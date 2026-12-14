@@ -1,0 +1,24 @@
+[package]
+name = "rusty-caffeine"
+version = "0.1.0"
+edition = "2021"
+description = "Replacement for PowerToys Awake, written in Rust"
+publish = false
+
+# Keeps this project independent of the one in the parent folder.
+[workspace]
+
+[dependencies]
+# preserve_order keeps PowerToys' settings file and custom tray times in their original order.
+serde_json = { version = "1", features = ["preserve_order"] }
+
+# Build-time only: embeds the icon, version info and manifest into the exe.
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true

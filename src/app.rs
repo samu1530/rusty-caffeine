@@ -1,15 +1,15 @@
-//! App state: the active mode, its timer and the daily schedule.
+//! App state: the active mode, its timer, the daily schedule and waking the PC.
 //!
 //! Everything here runs on the UI thread. `with` must never wrap a call that can dispatch
 //! window messages (the tray icon, menus, message boxes, destroying a window), or the state
 //! would be borrowed twice.
 
 use crate::cli::Cli;
-use crate::config::{Config, Screen, Timer};
+use crate::config::{fmt_secs, Config, When};
 use crate::ffi::*;
 use crate::settings::{Mode, Settings, Values};
 use crate::time::{self, daily_window, now_ft, ticks, FT_SEC};
-use crate::{main_hwnd, message, screen, tray};
+use crate::{main_hwnd, message, screen, tray, wake, window};
 use std::cell::RefCell;
 use std::path::Path;
 use std::ptr::null;
@@ -28,6 +28,9 @@ const MAX_RELOAD_RETRIES: u32 = 8;
 /// How long to keep the countdown in the tooltip live after the mouse last moved over it.
 const HOVER_MS: u64 = 10_000;
 
+/// Lengths in the "Keep awake for" menu after the one from the settings, in seconds.
+const COUNTDOWNS: [u32; 3] = [30 * 60, 60 * 60, 2 * 60 * 60];
+
 #[derive(Clone, Copy)]
 enum Deadline {
     /// Tick time, for countdowns.
@@ -45,28 +48,27 @@ impl Deadline {
     }
 }
 
-/// Which mode is on. Decides the check mark in the menu and the name in the tooltip.
-#[derive(Clone, Debug, PartialEq)]
+/// What turned keep awake on.
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum Active {
     Off,
-    /// Awake, screens off quickly.
-    Quick,
-    /// Awake, screens kept on.
-    KeepOn,
-    Preset(String),
-    Until,
-    /// Awake with the normal screen timeout, from PowerToys or the command line.
-    Plain,
+    /// The menu, the tray icon or the settings window. The screens follow the settings.
+    User,
+    /// The daily schedule. The screens follow the settings.
+    Schedule,
+    /// The time after waking the PC. The screens follow Windows, as nobody may be there.
+    Wake,
+    /// PowerToys or the command line, which also decide about the screens.
+    Outside,
 }
 
-/// What the user picked in the menu.
+/// What the user picked.
 pub enum Choice {
     Off,
-    Quick,
-    KeepOn,
-    Preset(usize),
-    /// Seconds. Uses the active mode's screen setting, or turns screens off quickly.
-    Countdown(u32),
+    On,
+    /// Seconds
+    For(u32),
+    /// The end chosen in the settings.
     Until,
 }
 
@@ -100,6 +102,10 @@ struct App {
     hovered_at: u64,
     /// Runs of the daily schedule that began before this FILETIME don't turn it on.
     schedule_from: u64,
+    /// The same for waking the PC.
+    wake_from: u64,
+    /// The app is closing, so nothing may turn on anymore.
+    released: bool,
 }
 
 thread_local! {
@@ -116,11 +122,15 @@ pub fn is_started() -> bool {
 
 /// What the menu needs to know.
 pub struct View {
-    pub config: Config,
-    pub active: Active,
-    pub counting_down: bool,
-    /// Label and seconds.
+    pub mode: Mode,
+    /// Whether the user started the mode, rather than the schedule or PowerToys.
+    pub by_user: bool,
+    /// Length of the running countdown in seconds, or 0.
+    pub running: u64,
+    /// Label and seconds. The first one is from the settings.
     pub countdowns: Vec<(String, u32)>,
+    /// When "Keep awake until" would end.
+    pub until: String,
     pub can_exit: bool,
 }
 
@@ -159,6 +169,8 @@ pub fn start(cli: &Cli, bound_pid: u32, folder: Option<&Path>) {
         reload_retries: 0,
         hovered_at: 0,
         schedule_from: now_ft(),
+        wake_from: now_ft(),
+        released: false,
     }));
     if folder.is_some() {
         apply(values, Active::Off, None, true);
@@ -185,8 +197,7 @@ pub fn start(cli: &Cli, bound_pid: u32, folder: Option<&Path>) {
         }
     };
     let ends = !matches!(end, End::Never);
-    let active = if cli.display_on { Active::KeepOn } else { Active::Plain };
-    engage(active, cli.display_on, None, end);
+    engage(Active::Outside, cli.display_on, None, end);
     with(|a| a.exit_when_done = ends);
 }
 
@@ -229,60 +240,50 @@ fn turn_off() {
     save();
 }
 
-/// Keep the screens on, and the temporary timeout, for a screen setting.
-fn resolve(screen: Screen, secs: u32) -> (bool, Option<u32>) {
-    (screen == Screen::On, (screen == Screen::Quick).then_some(secs))
+/// Turns on keep awake with the screens as chosen in the settings.
+fn engage_with_settings(active: Active, end: End) {
+    let (keep_on, screen_off) = with(|a| a.config.screens());
+    engage(active, keep_on, screen_off, end);
 }
 
-/// Switches to a mode picked by the user.
+/// Does what the user picked.
 pub fn choose(choice: Choice) {
-    let config = with(|a| a.config.clone());
-    let quick = config.screen_off_secs;
+    if with(|a| a.released) {
+        return;
+    }
     let now = now_ft();
     match choice {
         Choice::Off => {
             // Also skips the rest of today's run of the daily schedule.
-            with(|a| a.schedule_from = now);
+            with(|a| (a.schedule_from, a.wake_from) = (now, now));
             turn_off();
         }
-        Choice::Quick => engage(Active::Quick, false, Some(quick), End::Never),
-        Choice::KeepOn => engage(Active::KeepOn, true, None, End::Never),
-        Choice::Preset(index) => {
-            let Some(preset) = config.presets.get(index) else { return };
-            let (keep_on, off) = resolve(preset.screen, preset.screen_off_secs);
-            let end = match preset.timer {
-                Timer::None => End::Never,
-                Timer::Minutes(minutes) => End::Secs(minutes.saturating_mul(60)),
-                Timer::Until(end) => End::At(end.next(now)),
-            };
-            engage(Active::Preset(preset.name.clone()), keep_on, off, end);
-        }
-        Choice::Countdown(secs) => {
-            let (active, keep_on, off) =
-                with(|a| (a.active.clone(), a.values.keep_display_on, a.screen_off));
-            let (active, keep_on, off) = match active {
-                Active::Off => (Active::Quick, false, Some(quick)),
-                // It no longer ends at the set time, so name it after its screen setting.
-                Active::Until if keep_on => (Active::KeepOn, keep_on, off),
-                Active::Until if off.is_some() => (Active::Quick, keep_on, off),
-                Active::Until => (Active::Plain, keep_on, off),
-                other => (other, keep_on, off),
-            };
-            engage(active, keep_on, off, End::Secs(secs));
-        }
+        Choice::On => engage_with_settings(Active::User, End::Never),
+        Choice::For(secs) => engage_with_settings(Active::User, End::Secs(secs)),
         Choice::Until => {
-            let (keep_on, off) = resolve(config.until.screen, quick);
-            engage(Active::Until, keep_on, off, End::At(config.until.end.next(now)));
+            let end = with(|a| a.config.until_end(now));
+            engage_with_settings(Active::User, End::At(end));
         }
     }
+    warn_about_screens();
+}
+
+/// A click on the tray icon.
+pub fn toggle() {
+    let off = with(|a| a.values.mode == Mode::Passive);
+    choose(if off { Choice::On } else { Choice::Off });
+}
+
+/// Tells the user if the screen timeout couldn't be changed the last time.
+fn warn_about_screens() {
     let (failed, screen_off) = with(|a| (std::mem::take(&mut a.screen_failed), a.screen_off));
     if failed {
         let text = if screen_off.is_some() {
             "Windows didn't allow changing the screen timeout, so the screens may not turn off \
-             quickly. The PC is still being kept awake."
+             when they should. The PC is still being kept awake."
         } else {
             "Windows didn't allow putting your normal screen timeout back. The app will try \
-             again the next time you change modes or start it."
+             again the next time you turn keep awake on or off, or start the app."
         };
         message(main_hwnd(), text, MB_ICONWARNING);
     }
@@ -334,17 +335,23 @@ fn save() {
     });
 }
 
-/// Sets the timers for the end of the mode and the next start of the daily schedule.
+/// Sets the timers for the end of the mode, the next start of the daily schedule and the next
+/// time to wake the PC.
 fn arm_timers() {
     let now = now_ft();
-    let (deadline, schedule) = with(|a| {
-        let until = a.config.until;
-        let waiting = until.repeat && a.values.mode == Mode::Passive;
-        (
-            a.deadline.map(Deadline::remaining_ms),
-            waiting.then(|| (until.start.next(now) - now).div_ceil(FT_SEC / 1000)),
-        )
+    let (deadline, next_start, next_wake) = with(|a| {
+        let schedule = a.config.schedule;
+        let waiting = schedule.repeat && a.values.mode == Mode::Passive;
+        let next_start = waiting.then(|| schedule.start.next(now));
+        (a.deadline.map(Deadline::remaining_ms), next_start, a.config.wake.next(now))
     });
+    wake::set(next_wake);
+    // Waking counts in every mode: once its time has passed, the one after that has to be set.
+    let schedule = next_start
+        .into_iter()
+        .chain(next_wake)
+        .min()
+        .map(|at| at.saturating_sub(now).div_ceil(FT_SEC / 1000));
     let hwnd = main_hwnd();
     for (id, wait) in [(TIMER_DEADLINE, deadline), (TIMER_SCHEDULE, schedule)] {
         unsafe {
@@ -357,7 +364,8 @@ fn arm_timers() {
     }
 }
 
-/// Ends the mode if its time is up, and starts the daily schedule if it's due.
+/// Ends the mode if its time is up, and turns keep awake on if the daily schedule is due or
+/// the PC was just woken.
 pub fn check_timers() {
     if with(|a| a.deadline.map(Deadline::remaining_ms)) == Some(0) {
         if with(|a| a.exit_when_done) {
@@ -367,26 +375,30 @@ pub fn check_timers() {
         turn_off();
     }
     let now = now_ft();
-    let due = with(|a| -> Option<(Screen, u32, u64)> {
-        let until = a.config.until;
-        // After the clock was set back, this could otherwise block the schedule for a long time.
+    let due = with(|a| -> Option<(Active, u64)> {
+        let schedule = a.config.schedule;
+        // After the clock was set back, these could otherwise block both for a long time.
         a.schedule_from = a.schedule_from.min(now + 1);
-        // A mode the user turned on keeps going; the schedule takes over once it ends.
-        if !until.repeat || a.values.mode != Mode::Passive {
+        a.wake_from = a.wake_from.min(now + 1);
+        // If the user turned keep awake on, the schedule takes over once that ends.
+        if a.values.mode != Mode::Passive {
             return None;
         }
-        let (start, end) = daily_window(now, until.start, until.end)?;
-        if start < a.schedule_from {
-            return None;
+        let hours = daily_window(now, schedule.start, schedule.end)
+            .filter(|&(start, _)| schedule.repeat && start >= a.schedule_from);
+        if let Some((start, end)) = hours {
+            a.schedule_from = start + 1;
+            return Some((Active::Schedule, end));
         }
-        a.schedule_from = start + 1;
-        Some((until.screen, a.config.screen_off_secs, end))
+        let (start, end) =
+            a.config.wake.window(now).filter(|&(start, _)| start >= a.wake_from)?;
+        a.wake_from = start + 1;
+        Some((Active::Wake, end))
     });
-    if let Some((screen, secs, end)) = due {
-        let (keep_on, off) = resolve(screen, secs);
-        engage(Active::Until, keep_on, off, End::At(end));
-    } else {
-        arm_timers();
+    match due {
+        Some((Active::Wake, end)) => engage(Active::Wake, false, None, End::At(end)),
+        Some((active, end)) => engage_with_settings(active, End::At(end)),
+        None => arm_timers(),
     }
 }
 
@@ -401,57 +413,85 @@ pub fn set_locked(locked: bool) {
     keep_awake();
 }
 
-/// Takes over changes from the settings window. Returns false if they couldn't be saved to
-/// disk; they still apply until the app exits.
-pub fn set_config(config: Config) -> bool {
-    let saved = config.save().is_ok();
-    let (until_changed, daily_run) = with(|a| {
-        let old = a.config.until;
-        let changed = old != config.until;
-        let daily_run = old.repeat
-            && config.until.repeat
-            && daily_window(now_ft(), old.start, old.end).is_some();
-        if changed && config.until.repeat {
+/// Takes over changes made in the settings window.
+pub fn reload_config() {
+    // If the file can't be read right now, the current settings are better than the defaults.
+    let Some(config) = Config::read() else { return };
+    let now = now_ft();
+    let change = with(|a| {
+        if a.released || a.config == config {
+            return None;
+        }
+        let changed = a.config.schedule != config.schedule;
+        if changed && config.schedule.repeat {
             // Start right away if it's already within the new hours.
             a.schedule_from = 0;
         }
+        // A timer that's running follows the settings it was started with.
+        let old = u64::from(a.config.custom_minutes) * 60;
+        let moved = match a.values.mode {
+            _ if a.active != Active::User => None,
+            Mode::Timed => (config.custom_minutes != a.config.custom_minutes
+                && a.values.interval_secs() == old)
+                .then_some(End::Secs(config.custom_minutes * 60)),
+            Mode::Expirable => {
+                let end = config.until_end(now);
+                let same = (config.until, config.until_day) == (a.config.until, a.config.until_day)
+                    || a.values.expires == Some(end);
+                (!same).then_some(End::At(end))
+            }
+            Mode::Passive | Mode::Indefinite => None,
+        };
+        let woken = a.active == Active::Wake;
+        let wake_changed = a.config.wake != config.wake;
+        if wake_changed {
+            // New times count from now on, but a new length also applies to the current run.
+            a.wake_from = if woken { 0 } else { now };
+        }
         a.values.allow_display_off_while_locked = config.allow_display_off_while_locked;
-        // Use a new screen timeout right away.
-        if a.screen_off.is_some() {
-            let secs = match &a.active {
-                Active::Quick | Active::Until => Some(config.screen_off_secs),
-                Active::Preset(name) => config
-                    .presets
-                    .iter()
-                    .find(|p| p.name == *name && p.screen == Screen::Quick)
-                    .map(|p| p.screen_off_secs),
-                _ => None,
-            };
-            a.screen_off = secs.or(a.screen_off);
+        if matches!(a.active, Active::User | Active::Schedule) {
+            (a.values.keep_display_on, a.screen_off) = config.screens();
         }
         a.config = config;
-        (changed && a.active == Active::Until, daily_run)
+        let rerun = (changed && a.active == Active::Schedule) || (wake_changed && woken);
+        Some((rerun, moved))
     });
+    let Some((rerun, moved)) = change else { return };
     keep_awake();
     save();
-    if until_changed && daily_run {
-        // The schedule check below turns it on again if it's still within the new hours.
+    if rerun {
+        // The check below turns it on again if it should still be on.
         turn_off();
-    } else if until_changed {
-        choose(Choice::Until);
+    }
+    if let Some(end) = moved {
+        engage_with_settings(Active::User, end);
     }
     check_timers();
     refresh_tray();
-    saved
+    warn_about_screens();
 }
 
-pub fn config() -> Config {
-    with(|a| a.config.clone())
-}
-
-/// Whether PowerToys starts and stops this app.
-pub fn run_by_powertoys() -> bool {
-    with(|a| (a.settings.is_some() || a.starting) && a.bound_pid != 0)
+/// Makes the settings file ready for the settings window. Returns whether PowerToys starts
+/// and stops this app.
+pub fn prepare_settings() -> bool {
+    let (current, shared, powertoys) = with(|a| {
+        let shared = a.settings.is_some();
+        (a.config.clone(), shared, (shared || a.starting) && a.bound_pid != 0)
+    });
+    let allow = current.allow_display_off_while_locked;
+    match Config::read() {
+        // One setting is shared with PowerToys, and may have been changed there.
+        Some(file) if shared && file.allow_display_off_while_locked != allow => {
+            let _ = Config { allow_display_off_while_locked: allow, ..file }.save();
+        }
+        Some(_) => {}
+        None => {
+            let _ = current.save();
+        }
+    }
+    // The file may also have been edited by hand.
+    reload_config();
+    powertoys
 }
 
 /// Something changed in the PowerToys settings folder.
@@ -493,15 +533,13 @@ pub fn reload() {
         let (active, screen_off) = if values.mode == Mode::Passive {
             if a.values.mode != Mode::Passive {
                 // Turned off in PowerToys, which counts like turning it off in the menu.
-                a.schedule_from = now_ft();
+                (a.schedule_from, a.wake_from) = (now_ft(), now_ft());
             }
             (Active::Off, None)
         } else if same_mode {
-            (a.active.clone(), a.screen_off)
-        } else if values.keep_display_on {
-            (Active::KeepOn, None)
+            (a.active, a.screen_off)
         } else {
-            (Active::Plain, None)
+            (Active::Outside, None)
         };
         (Some((values, active, screen_off)), reset)
     });
@@ -541,30 +579,42 @@ pub fn refresh_tray() {
 }
 
 pub fn view() -> View {
-    with(|a| View {
-        config: a.config.clone(),
-        active: a.active.clone(),
-        counting_down: a.values.mode == Mode::Timed,
+    let now = now_ft();
+    with(|a| {
         // Custom times set in PowerToys win over our own.
-        countdowns: if a.values.tray_times.is_empty() {
-            let secs = a.config.countdowns.iter().map(|minutes| minutes * 60);
-            secs.map(|secs| (crate::config::fmt_secs(secs), secs)).collect()
+        let times = if a.values.tray_times.is_empty() {
+            COUNTDOWNS.map(|secs| (fmt_secs(secs), secs)).to_vec()
         } else {
             a.values.tray_times.clone()
-        },
-        // When PowerToys started us, it's the one that turns us off.
-        can_exit: a.bound_pid == 0 || (a.settings.is_none() && !a.starting),
+        };
+        let chosen = a.config.custom_minutes * 60;
+        let mut countdowns = vec![(format!("{} (set in Settings)", fmt_secs(chosen)), chosen)];
+        countdowns.extend(times.into_iter().filter(|&(_, secs)| secs != chosen));
+        let end = a.config.until_end(now);
+        View {
+            mode: a.values.mode,
+            by_user: a.active == Active::User,
+            running: if a.values.mode == Mode::Timed { a.values.interval_secs() } else { 0 },
+            countdowns,
+            until: format!("{}, {}", time::fmt_day(end, now, false), time::fmt_at(end)),
+            // When PowerToys started us, it's the one that turns us off.
+            can_exit: a.bound_pid == 0 || (a.settings.is_none() && !a.starting),
+        }
     })
 }
 
 /// Back to normal Windows behavior. Called when the app exits or Windows shuts down.
 pub fn release() {
+    window::close();
     with(|a| {
+        a.released = true;
         // Off, so that a late message can't turn anything back on.
         a.values.mode = Mode::Passive;
         a.deadline = None;
-        a.config.until.repeat = false;
+        a.config.schedule.repeat = false;
+        a.config.wake.when = When::Never;
     });
+    wake::set(None);
     keep_awake();
 }
 
@@ -590,21 +640,26 @@ fn keep_awake() {
 
 impl App {
     fn tooltip(&self) -> String {
-        let config = &self.config;
-        let mode = match &self.active {
-            Active::Off if config.until.repeat => {
-                format!("Off, turns on daily at {}", config.until.start.show())
+        let schedule = self.config.schedule;
+        let mode = match self.screen_off {
+            _ if self.values.mode == Mode::Passive && schedule.repeat => {
+                format!("Off, turns on daily at {}", schedule.start.show())
             }
-            Active::Off => "Off".to_string(),
-            Active::Quick => "Awake, screens off quickly".to_string(),
-            Active::KeepOn => "Awake, screens kept on".to_string(),
-            Active::Preset(name) => format!("Awake: {}", shorten(name, 40)),
-            Active::Until | Active::Plain => "Awake".to_string(),
+            _ if self.values.mode == Mode::Passive => "Off".to_string(),
+            _ if self.values.keep_display_on => "Awake, screens stay on".to_string(),
+            Some(secs) => format!("Awake, screens off after {}", fmt_secs(secs)),
+            None => "Awake".to_string(),
         };
         let mut text = format!("Rusty Caffeine\n{mode}");
+        let now = now_ft();
+        let next_wake = self.config.wake.next(now);
+        if let Some(at) = next_wake.filter(|_| self.values.mode == Mode::Passive) {
+            text += &format!("\nWakes the PC at {}", time::fmt_at(at));
+        }
         if let Some(deadline) = self.deadline {
             if let Some(end) = self.values.expires.filter(|_| self.values.mode == Mode::Expirable) {
-                text += &format!("\nUntil {}", time::fmt_until(end));
+                let day = time::fmt_day(end, now, false);
+                text += &format!("\nUntil {day}, {}", time::fmt_at(end));
             }
             text += &format!("\n{} remaining", time::fmt_remaining(deadline.remaining_ms()));
         }
@@ -613,14 +668,6 @@ impl App {
         }
         text
     }
-}
-
-/// Windows cuts tooltips off at 127 characters; this saves room for the time.
-fn shorten(text: &str, max: usize) -> String {
-    if text.chars().count() <= max {
-        return text.to_string();
-    }
-    text.chars().take(max - 1).chain(['…']).collect()
 }
 
 fn execution_flags(values: &Values, locked: bool) -> u32 {
@@ -683,24 +730,11 @@ mod tests {
     }
 
     #[test]
-    fn screen_settings() {
-        assert_eq!(resolve(Screen::Quick, 60), (false, Some(60)));
-        assert_eq!(resolve(Screen::On, 60), (true, None));
-        assert_eq!(resolve(Screen::Normal, 60), (false, None));
-    }
-
-    #[test]
     fn deadlines_count_down() {
         let timed = Deadline::Tick(ticks() + 60_000).remaining_ms();
         assert!((59_000..=60_000).contains(&timed), "{timed}");
         let clock = Deadline::Clock(now_ft() + 60 * FT_SEC).remaining_ms();
         assert!((59_000..=60_000).contains(&clock), "{clock}");
         assert_eq!(Deadline::Clock(0).remaining_ms(), 0);
-    }
-
-    #[test]
-    fn long_names_are_shortened() {
-        assert_eq!(shorten("Game install", 40), "Game install");
-        assert_eq!(shorten("abcdef", 4), "abc…");
     }
 }

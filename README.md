@@ -4,53 +4,78 @@ A replacement for [PowerToys Awake](https://learn.microsoft.com/windows/powertoy
 
 It has Awake's modes, command line and PowerToys integration, plus:
 
-- **Screens off quickly:** keep the PC awake while its screens turn off after a minute, or any time you set
-- **Custom modes:** your own mix of screen behavior and timer, right in the tray menu
-- **Awake until a time:** once, or every day
+- **One click:** click the tray icon to turn keep awake on or off
+- **Screens off while awake:** the PC keeps running while its screens turn off after a minute, or any time you choose
+- **Timers:** your own length, 30 minutes, 1 hour, 2 hours, or until a date and time
+- **Daily schedule:** turns on and off by itself at the times you set
+- **Wakes the PC from sleep:** at a set time every day, or every few hours
 - **Always starts in Off:** a restart never leaves the PC awake by accident
 - **Crash-safe:** your normal screen timeout comes back, even after a power cut
-- **A settings window** that only uses memory while it's open
+- **A Windows 11 style settings window** that only uses memory while it's open
 
 This is an independent project, not affiliated with or endorsed by Microsoft. It contains no PowerToys files.
 
 ## Getting started
 
-Turn Awake off in PowerToys first, because only one Awake can run at a time. Then run `rusty-caffeine.exe` and click its tray icon with either button.
+Turn Awake off in PowerToys first, because only one Awake can run at a time. Then run `rusty-caffeine.exe`.
+
+- **Left click** the tray icon to turn keep awake on, and again to turn it off.
+- **Right click** it for the menu.
 
 | Menu item | What it does |
 |---|---|
 | Off | Your normal Windows power plan |
-| Awake, screens off after 1 minute | Keeps the PC awake and turns the screens off quickly. Your normal screen timeout comes back as soon as this mode ends |
-| Awake, keep screens on | Keeps the PC and the screens on |
-| Your custom modes | Set up in Settings, each with its own screen behavior and optional timer |
-| Awake for | Countdowns. They keep the active mode's screen behavior, or turn the screens off quickly if nothing was active |
-| Awake until 19:00 | Stays awake until the next time the clock shows this time, then turns off |
+| Keep awake | Keeps the PC awake until you turn it off |
+| Keep awake for | The length set in Settings, 30 minutes, 1 hour or 2 hours |
+| Keep awake until … | Until the date and time set in Settings. The menu shows when that is, such as "tomorrow, 7:00 PM" |
+| Settings | What the screens do while awake, timers, the daily schedule, waking the PC and **Start with Windows** |
 
 The icon is a moon when off and a coffee cup when awake. Hover over it to see the mode and the time left.
 
-**The app always starts in Off**, including after a restart. The active mode is never saved. Only two things turn it on without a click: the daily schedule, and command line options that ask for it.
+**The app always starts in Off**, including after a restart. Whether it was on is never saved. Only three things turn it on without a click: the daily schedule, waking the PC, and command line options that ask for it.
 
-Settings has everything else, including **Start with Windows**. Its window only exists while it's open.
+Changes in Settings are saved and used right away. The window runs separately from the tray app, so all of its memory is freed when you close it.
 
-### Repeat every day
+### Timers
 
-"Awake until a set time" runs once by default. With **Repeat every day**, it also turns on by itself at the start time you set.
+Set the length, and the end date and time, on the Timers page. Then start either one from the tray menu. Hover over the icon to see the time left.
 
-- If the app starts in the middle of those hours, it stays off until the next day's start. Saving a change to these settings during those hours turns it on right away.
-- Turning it off in the menu lasts until the next day's start.
-- If another mode is active at the start time, the schedule waits until that mode ends.
-- An end time before the start time means the next morning.
-- It can't wake a sleeping PC. If the PC was asleep at the start time, the schedule turns on once it wakes up.
+- If you change a timer that's running, it follows: a new length starts counting from that moment, and a new end applies right away.
+- The end date can be up to 60 days ahead. Once it has passed, **Keep awake until** uses the next time the clock shows the chosen time, so it also works from day to day.
+
+### The daily schedule
+
+Turn on **Repeat every day** on the Schedule page and choose when to turn on and off.
+
+- If the app starts in the middle of those hours, it stays off until the next day's start. Changing the schedule during those hours turns it on right away.
+- Turning it off by hand lasts until the next day's start.
+- If you already turned keep awake on, the schedule waits until that ends.
+- An end time before the start time means the next morning. Two equal times mean the whole day.
+- It doesn't wake a sleeping PC by itself. If the PC was asleep at the start time, the schedule turns on once it wakes up. To wake it for the schedule, set the same time on the Wake page.
+
+### Waking the PC
+
+On the Wake page, choose **Every day** with a time, or **Every hour** up to **Every 12 hours**. Then choose how long the PC stays awake, from 5 minutes to 8 hours.
+
+- The hours are counted from midnight, so you always know when the PC can be reached. Every 3 hours means 00:00, 03:00, 06:00 and so on.
+- After that time, the PC goes back to sleep when Windows is set to, unless you've turned keep awake on.
+- If the PC is already on at a wake time, it's kept awake for the same length. Staying awake for as long as the interval, or longer, means it never sleeps.
+- Turning it off by hand lasts until the next wake time.
+- It doesn't turn the screens on or change their timeout.
+- The app has to be running and the PC asleep. It can't turn on a PC that was shut down, so turn on **Start with Windows** if you rely on this.
+- Windows has to allow wake timers, and the Wake page tells you if it doesn't. Some PCs also need a setting in the BIOS, and laptops on battery or with Modern Standby may ignore wake timers.
+
+To test it, set a time a few minutes ahead and put the PC to sleep. Afterwards, `powercfg /lastwake` shows what woke it.
 
 ### The screen timeout
 
-To turn the screens off quickly, the app changes "turn off the screen after" for plugged-in use in your active power plan. It saves your normal value to disk first and puts it back when the mode ends, when you exit, and when Windows shuts down. After a crash or power cut, it puts it back the next time the app starts, so turn on **Start with Windows** if you rely on that.
+With **Screens while awake** set to a time, the app changes "turn off the screen after" for plugged-in use in your active power plan. It saves your normal value to disk first and puts it back when keep awake ends, when you exit, and when Windows shuts down. After a crash or power cut, it puts it back the next time the app starts, so turn on **Start with Windows** if you rely on that.
 
-If you change the timeout in Windows yourself while a mode is active, your change is kept. If your normal timeout is already shorter, nothing is changed. A screen saver or another app can still keep the screens on.
+If you change the timeout in Windows yourself while keep awake is on, your change is kept. If your normal timeout is already shorter, nothing is changed. A screen saver or another app can still keep the screens on.
 
 ### Using the PC remotely
 
-An awake mode keeps the PC reachable while its screens are off. It doesn't stop someone from putting the PC to sleep by hand, and it doesn't turn itself back on after Windows Update restarts the PC, unless the daily schedule does. Some remote desktop apps can't show the desktop while the screens are off, so try yours before you leave.
+Keep awake leaves the PC reachable while its screens are off. It doesn't stop someone from putting the PC to sleep by hand, and it doesn't turn itself back on after Windows Update restarts the PC, unless the daily schedule does. Some remote desktop apps can't show the desktop while the screens are off, so try yours before you leave.
 
 ## Using it inside PowerToys
 
@@ -63,7 +88,7 @@ PowerToys can run this in place of its own Awake, including the settings page an
 
 To undo it, turn Awake off, delete the copy and rename the original back. PowerToys updates and repairs put the original back too, so you'd need to repeat these steps.
 
-The settings page in PowerToys then works as usual, and the extra features are in this app's own Settings. Countdowns set in PowerToys (`customTrayTimes`) replace the ones from Settings. PowerToys starts the app, so **Start with Windows** is unavailable, and each start sets the mode to Off.
+The settings page in PowerToys then works as usual, and the extra features are in this app's own Settings. Countdowns set in PowerToys (`customTrayTimes`) replace the three times in the menu. PowerToys starts the app, so **Start with Windows** is unavailable, and each start sets the mode to Off.
 
 To share settings with PowerToys without replacing its exe, run `rusty-caffeine.exe --use-pt-config`.
 
@@ -90,7 +115,7 @@ The app's own settings are in `%LOCALAPPDATA%\RustyCaffeine\settings.json`. The 
 - Without PowerToys, Awake opens a console window and its tray menu doesn't work. This shows no console, and the menu works.
 - An `--expire-at` time in the past is an error. Awake keeps running but does nothing.
 - If another program saves the settings without changing the timer, a running timer carries on. Awake restarts it.
-- "Let screens turn off while the PC is locked" follows Awake's latest source code. Older PowerToys versions don't have it and keep the screen on when locked; turn the option off in Settings to get that behavior.
+- **Screens can turn off when locked** follows Awake's latest source code. Older PowerToys versions don't have it and keep the screen on when locked; turn the option off in Settings to get that behavior.
 - English only, with no log files or telemetry.
 
 ## Building
@@ -100,3 +125,7 @@ The **Build** workflow on GitHub runs the tests and uploads `rusty-caffeine.exe`
 To build locally, install Rust with the MSVC toolchain and run `cargo build --release`.
 
 The exe isn't signed, so SmartScreen may warn about it the first time.
+
+## Credits
+
+The look of the settings window comes from Rusty Twinkle Tray, based on [rusty-twinkle-tray](https://github.com/sidit77/rusty-twinkle-tray) by sidit77. The bindings in `lib/windows-ext` are from the same project. Its MIT license is in [lib/windows-ext/License.md](lib/windows-ext/License.md).

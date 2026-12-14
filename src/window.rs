@@ -1,134 +1,574 @@
-//! The settings window. Built from native controls when opened, and gone completely once
-//! it's closed. Nothing changes until Save.
+//! The settings window, in the style of Windows 11's own settings.
 //!
-//! Setting a control's text or selection can send messages back to this window right away,
-//! so no RefCell may be borrowed during such calls.
+//! It runs as a second process of this exe, so the tray app stays small: everything the
+//! window needs is gone from memory once it's closed. The layout is in assets/settings.xaml.
+//!
+//! Changes are saved right away. The tray app is told about them with window messages.
 
-use crate::config::{Config, Preset, Screen, Timer, Until, MAX_MINUTES, SCREEN_OFF_RANGE};
+use crate::config::{
+    fmt_minutes, fmt_secs, Config, Screen, When, STAY_MINUTES, WAKE_HOURS,
+};
 use crate::ffi::*;
-use crate::time::Clock;
-use crate::{app, autostart, from_wide, message, wide};
+use crate::time::{self, now_ft, show_hour, Clock, Day, FT_SEC};
+use crate::{autostart, message, system, wake, wide};
+use crate::{MAIN_CLASS, WM_CONFIG_CHANGED};
 use std::cell::{Cell, RefCell};
-use std::mem::size_of;
+use std::ffi::c_void;
+use std::mem::{size_of, transmute};
 use std::ptr::null;
+use std::rc::Rc;
+use windows_core::{ComInterface, Interface, Result, HRESULT, HSTRING};
+use windows_ext::IXamlSourceTransparency;
+use windows_ext::Win32::Foundation::HWND as XamlHwnd;
+use windows_ext::Win32::System::WinRT::Xaml::{
+    IDesktopWindowXamlSourceNative, IDesktopWindowXamlSourceNative2,
+};
+use windows_ext::UI::Xaml::Controls::{
+    Button, ComboBox, SelectionChangedEventHandler, TextBlock, ToggleSwitch,
+};
+use windows_ext::UI::Xaml::Hosting::{DesktopWindowXamlSource, WindowsXamlManager};
+use windows_ext::UI::Xaml::Markup::XamlReader;
+use windows_ext::UI::Xaml::{
+    ElementTheme, FrameworkElement, RoutedEventHandler, UIElement, Visibility,
+    Window as XamlWindow,
+};
 
-// Control IDs. 1 and 2 are what Enter and Escape send.
-const SAVE: i32 = 1;
-const CANCEL: i32 = 2;
-const SCREEN_OFF: i32 = 10;
-const LOCKED: i32 = 11;
-const UNTIL_END: i32 = 12;
-const UNTIL_SCREEN: i32 = 13;
-const REPEAT: i32 = 14;
-const UNTIL_START: i32 = 15;
-const COUNTDOWNS: i32 = 16;
-const LIST: i32 = 17;
-const ADD: i32 = 18;
-const REMOVE: i32 = 19;
-const NAME: i32 = 20;
-const PRESET_SCREEN: i32 = 21;
-const PRESET_SECS: i32 = 22;
-const TIMER: i32 = 23;
-const TIMER_VALUE: i32 = 24;
-const TIMER_HINT: i32 = 25;
-const START_WITH_WINDOWS: i32 = 26;
-const LABEL: i32 = -1;
+const CLASS: &str = "RustyCaffeineSettings";
+const LAYOUT: &str = include_str!("../assets/settings.xaml");
 
-// Control styles and messages
-const BS_DEFPUSHBUTTON: u32 = 0x1;
-const BS_AUTOCHECKBOX: u32 = 0x3;
-const BS_GROUPBOX: u32 = 0x7;
-const ES_AUTOHSCROLL: u32 = 0x80;
-const ES_NUMBER: u32 = 0x2000;
-const CBS_DROPDOWNLIST: u32 = 0x3;
-const LBS_NOTIFY: u32 = 0x1;
-const LBS_NOINTEGRALHEIGHT: u32 = 0x100;
-const DTS_TIMEFORMAT: u32 = 0x9;
-const BM_GETCHECK: u32 = 0xF0;
-const BM_SETCHECK: u32 = 0xF1;
-const EM_SETLIMITTEXT: u32 = 0xC5;
-const CB_ADDSTRING: u32 = 0x143;
-const CB_GETCURSEL: u32 = 0x147;
-const CB_SETCURSEL: u32 = 0x14E;
-const LB_ADDSTRING: u32 = 0x180;
-const LB_INSERTSTRING: u32 = 0x181;
-const LB_DELETESTRING: u32 = 0x182;
-const LB_SETCURSEL: u32 = 0x186;
-const LB_GETCURSEL: u32 = 0x188;
-const DTM_GETSYSTEMTIME: u32 = 0x1001;
-const DTM_SETSYSTEMTIME: u32 = 0x1002;
-const DTM_SETFORMATW: u32 = 0x1032;
-const ICC_DATE_CLASSES: u32 = 0x100;
-const BN_CLICKED: u32 = 0;
-const SELCHANGE: u32 = 1; // Same for list and combo boxes
-const EN_CHANGE: u32 = 0x300;
+/// Asks an open settings window to show a page and come to the front.
+const WM_SHOW_PAGE: u32 = WM_APP + 1;
+/// Something went wrong in an event handler. Messages are shown from here instead, because
+/// XAML shouldn't be left waiting in the middle of an event.
+const WM_PROBLEM: u32 = WM_APP + 2;
 
-const STYLE: u32 = WS_CAPTION | WS_SYSMENU | WS_MINIMIZEBOX;
-/// Size of the contents at 100% scaling.
-const SIZE: (i32, i32) = (520, 550);
+const PROBLEMS: [&str; 2] = [
+    "The settings could not be saved.",
+    "Windows didn't allow changing \"Start with Windows\".",
+];
+const NOT_SAVED: usize = 0;
+const NO_AUTOSTART: usize = 1;
 
-// Positions in the two lists of choices for a custom mode.
-const SCREENS: [&str; 3] = ["Turn off quickly", "Keep on", "Normal screen timeout"];
-const TIMERS: [&str; 3] = ["No timer", "For a number of minutes", "Until a time"];
-const TIMER_MINUTES: usize = 1;
-const TIMER_UNTIL: usize = 2;
+/// Size at 100% scaling, and the smallest it can be made.
+const SIZE: (i32, i32) = (820, 520);
+const MIN_SIZE: (i32, i32) = (700, 360);
 
-/// A custom mode while it's being edited. Keeps the text as typed until Save checks it.
-#[derive(Clone, Debug, PartialEq)]
-struct Draft {
-    name: String,
-    /// Index in SCREENS
-    screen: usize,
-    secs: String,
-    /// Index in TIMERS
-    timer: usize,
-    value: String,
+/// Keeps "from now" on the Timers page up to date.
+const TIMER_CLOCK: usize = 1;
+const CLOCK_MS: u32 = 15_000;
+
+/// How many days ahead "Keep awake until" can end.
+const DAYS: i64 = 60;
+
+/// Choices for turning the screens off, in seconds.
+const SCREEN_OFF: [u32; 7] = [30, 60, 120, 300, 600, 900, 1800];
+
+#[derive(Clone, Copy, Debug, Default, PartialEq)]
+pub enum Page {
+    #[default]
+    General,
+    Timers,
+    Schedule,
+    Wake,
 }
 
-/// Where a control goes at 100% scaling: x, y, width, height.
-type Place = [i32; 4];
+impl Page {
+    const ALL: [Page; 4] = [Page::General, Page::Timers, Page::Schedule, Page::Wake];
+
+    /// Used on the command line and for the names in the layout.
+    fn name(self) -> &'static str {
+        match self {
+            Page::General => "General",
+            Page::Timers => "Timers",
+            Page::Schedule => "Schedule",
+            Page::Wake => "Wake",
+        }
+    }
+
+    pub fn parse(name: &str) -> Page {
+        Page::ALL.into_iter().find(|p| p.name() == name).unwrap_or_default()
+    }
+}
+
+// Called by the tray app
+
+/// Opens the window, or brings it to the front.
+pub fn open(page: Page, powertoys: bool) {
+    if activate(page) {
+        return;
+    }
+    let started = std::env::current_exe().and_then(|exe| {
+        let mut command = std::process::Command::new(exe);
+        command.args(["--settings", page.name()]);
+        if powertoys {
+            command.arg("--powertoys");
+        }
+        command.spawn()
+    });
+    if started.is_err() {
+        message(0, "Could not open the settings window.", MB_ICONWARNING);
+    }
+}
+
+/// Closes the window, if it's open.
+pub fn close() {
+    let hwnd = find_window(CLASS);
+    if hwnd != 0 {
+        unsafe { PostMessageW(hwnd, WM_CLOSE, 0, 0) };
+    }
+}
+
+fn find_window(class: &str) -> HWND {
+    let class = wide(class);
+    unsafe { FindWindowW(class.as_ptr(), null()) }
+}
+
+/// Returns false if the window isn't open.
+fn activate(page: Page) -> bool {
+    let hwnd = find_window(CLASS);
+    if hwnd == 0 {
+        return false;
+    }
+    unsafe {
+        PostMessageW(hwnd, WM_SHOW_PAGE, page as usize, 0);
+        SetForegroundWindow(hwnd);
+    }
+    true
+}
+
+// Everything below runs in the settings process
+
+/// A pair of drop-downs: hours and minutes.
+type Time = (ComboBox, ComboBox);
+
+struct Ui {
+    root: FrameworkElement,
+    /// Each page with the highlight of its button in the sidebar.
+    pages: Vec<(UIElement, UIElement)>,
+    screen: ComboBox,
+    /// What the drop-down's choices mean.
+    screens: Vec<(Screen, u32)>,
+    locked: ToggleSwitch,
+    startup: ToggleSwitch,
+    keep_for: Time,
+    for_note: TextBlock,
+    until_day: ComboBox,
+    /// What the drop-down's choices mean.
+    days: Vec<Day>,
+    until: Time,
+    until_text: TextBlock,
+    until_note: TextBlock,
+    repeat: ToggleSwitch,
+    on: Time,
+    off: Time,
+    wake: ComboBox,
+    wake_at: Time,
+    stay: ComboBox,
+    config: RefCell<Config>,
+    native: IDesktopWindowXamlSourceNative2,
+    // Dropping these two ends XAML, so they come last.
+    source: DesktopWindowXamlSource,
+    _manager: WindowsXamlManager,
+}
 
 thread_local! {
     static WINDOW: Cell<HWND> = const { Cell::new(0) };
-    static FONT: Cell<HANDLE> = const { Cell::new(0) };
-    /// The control to return to when the window is activated again.
-    static FOCUS: Cell<HWND> = const { Cell::new(0) };
-    static CONTROLS: RefCell<Vec<(HWND, Place)>> = const { RefCell::new(Vec::new()) };
-    static DRAFTS: RefCell<Vec<Draft>> = const { RefCell::new(Vec::new()) };
-    /// Set while the app itself fills in controls, to tell that apart from typing.
-    static FILLING: Cell<bool> = const { Cell::new(false) };
+    /// The window XAML draws in, which fills ours.
+    static ISLAND: Cell<HWND> = const { Cell::new(0) };
+    static UI: RefCell<Option<Rc<Ui>>> = const { RefCell::new(None) };
 }
 
-pub fn handle() -> HWND {
-    WINDOW.get()
+/// A copy of the pointer, so nothing stays borrowed while controls call back into this file.
+fn ui() -> Option<Rc<Ui>> {
+    UI.with(|ui| ui.borrow().clone())
 }
 
-/// Opens the window, or brings it to the front.
-pub fn open() {
-    let mut hwnd = WINDOW.get();
-    if hwnd == 0 {
-        hwnd = create();
-        if hwnd == 0 {
-            message(0, "Could not open the settings window.", MB_ICONWARNING);
-            return;
+/// Shows the window until it's closed. Returns the exit code.
+pub fn run(page: Page, powertoys: bool) -> i32 {
+    if activate(page) {
+        return 0;
+    }
+    if let Err(error) = create(page, powertoys) {
+        let text = format!("Could not open the settings window.\n\n{error}");
+        message(0, &text, MB_ICONWARNING);
+        return 1;
+    }
+    let mut msg = MSG::default();
+    unsafe {
+        while GetMessageW(&mut msg, 0, 0, 0) > 0 {
+            if !handled_by_xaml(&msg) {
+                TranslateMessage(&msg);
+                DispatchMessageW(&msg);
+            }
         }
-        fill(&app::config());
     }
+    drop(UI.take());
+    msg.wParam as i32
+}
+
+/// Gives XAML the first look at each message. It needs this for keys like Tab.
+fn handled_by_xaml(msg: &MSG) -> bool {
+    type PreTranslateMessage =
+        unsafe extern "system" fn(*mut c_void, *const MSG, *mut BOOL) -> HRESULT;
+    /// After the three functions of IUnknown, AttachToWindow and WindowHandle.
+    const SLOT: usize = 5;
+    let Some(ui) = ui() else { return false };
+    let mut handled = 0;
+    // The bindings don't include this function, so it's looked up by its position.
     unsafe {
-        ShowWindow(hwnd, if IsIconic(hwnd) != 0 { SW_RESTORE } else { SW_SHOW });
-        SetForegroundWindow(hwnd);
-        SetFocus(item(SCREEN_OFF));
+        let this = ui.native.as_raw();
+        let functions = *this.cast::<*const *const c_void>();
+        let translate: PreTranslateMessage = transmute(*functions.add(SLOT));
+        translate(this, msg, &mut handled).is_ok() && handled != 0
     }
 }
 
-fn create() -> HWND {
-    let (class, title) = (wide("RustyCaffeineSettings"), wide("Rusty Caffeine settings"));
-    let init = INITCOMMONCONTROLSEX {
-        dwSize: size_of::<INITCOMMONCONTROLSEX>() as u32,
-        dwICC: ICC_DATE_CLASSES,
-    };
+fn create(page: Page, powertoys: bool) -> Result<()> {
+    let config = Config::load();
+    unsafe { CoInitializeEx(null(), COINIT_APARTMENTTHREADED) };
+    let manager = WindowsXamlManager::InitializeForCurrentThread()?;
+    let transparent = XamlWindow::Current()
+        .and_then(|window| window.cast::<IXamlSourceTransparency>())
+        .and_then(|window| window.SetIsBackgroundTransparent(true))
+        .is_ok();
+
+    let hwnd = create_window();
+    if hwnd == 0 {
+        return Err(HRESULT(E_FAIL).into());
+    }
+    WINDOW.set(hwnd);
+    let source = DesktopWindowXamlSource::new()?;
+    let native = source.cast::<IDesktopWindowXamlSourceNative>()?;
     unsafe {
-        InitCommonControlsEx(&init);
+        native.AttachToWindow(XamlHwnd(hwnd))?;
+        ISLAND.set(native.WindowHandle()?.0);
+    }
+
+    let screens = screen_choices(&config);
+    let days = day_choices(&config, now_ft());
+    let layout = fill_in(&screens, &days, powertoys, wake::is_allowed());
+    let root = XamlReader::Load(&HSTRING::from(layout.as_str()))?.cast::<FrameworkElement>()?;
+    if transparent && set_attribute(hwnd, DWMWA_SYSTEMBACKDROP_TYPE, DWMSBT_MAINWINDOW) {
+        // Windows draws the background instead, including the title bar's.
+        set_attribute(hwnd, DWMWA_CAPTION_COLOR, DWMWA_COLOR_NONE);
+        find::<UIElement>(&root, "SolidBackground")?.SetVisibility(Visibility::Collapsed)?;
+    }
+    let mut pages = Vec::new();
+    for page in Page::ALL {
+        let name = page.name();
+        let shown = find(&root, &format!("{name}Page"))?;
+        pages.push((shown, find(&root, &format!("{name}Mark"))?));
+    }
+    let time = |name: &str| -> Result<Time> {
+        Ok((find(&root, &format!("{name}Hour"))?, find(&root, &format!("{name}Minute"))?))
+    };
+
+    let ui = Rc::new(Ui {
+        pages,
+        screen: find(&root, "ScreenBox")?,
+        screens,
+        locked: find(&root, "LockedSwitch")?,
+        startup: find(&root, "StartupSwitch")?,
+        keep_for: (find(&root, "ForHours")?, find(&root, "ForMinutes")?),
+        for_note: find(&root, "ForNote")?,
+        until_day: find(&root, "UntilDay")?,
+        days,
+        until: time("Until")?,
+        until_text: find(&root, "UntilText")?,
+        until_note: find(&root, "UntilNote")?,
+        repeat: find(&root, "RepeatSwitch")?,
+        on: time("On")?,
+        off: time("Off")?,
+        wake: find(&root, "WakeBox")?,
+        wake_at: time("Wake")?,
+        stay: find(&root, "StayBox")?,
+        config: RefCell::new(config.clone()),
+        native: source.cast()?,
+        root,
+        source,
+        _manager: manager,
+    });
+    ui.show(&config, powertoys)?;
+    ui.show_page(page)?;
+    // Only now, so that filling in the controls doesn't count as a change.
+    ui.connect()?;
+    ui.source.SetContent(&ui.root)?;
+    UI.set(Some(ui));
+
+    update_theme();
+    place(hwnd);
+    unsafe {
+        SetTimer(hwnd, TIMER_CLOCK, CLOCK_MS, null());
+        ShowWindow(hwnd, SW_SHOW);
+        SetForegroundWindow(hwnd);
+    }
+    Ok(())
+}
+
+fn find<T: ComInterface>(root: &FrameworkElement, name: &str) -> Result<T> {
+    root.FindName(&HSTRING::from(name))?.cast::<T>()
+}
+
+fn screen_choices(config: &Config) -> Vec<(Screen, u32)> {
+    let mut secs = SCREEN_OFF.to_vec();
+    if !secs.contains(&config.screen_off_secs) {
+        // Set by hand in the settings file.
+        secs.push(config.screen_off_secs);
+        secs.sort_unstable();
+    }
+    let mut choices: Vec<_> = secs.into_iter().map(|secs| (Screen::Quick, secs)).collect();
+    // These two don't use the time, so choosing them keeps it as it is.
+    choices.extend([Screen::On, Screen::Normal].map(|screen| (screen, config.screen_off_secs)));
+    choices
+}
+
+fn day_choices(config: &Config, now: u64) -> Vec<Day> {
+    let today = Day::of(now);
+    let mut days: Vec<Day> = (0..DAYS).map(|n| today.plus(n)).collect();
+    let end = Day::of(config.until_end(now));
+    if !days.contains(&end) {
+        // Set by hand in the settings file.
+        days.push(end);
+    }
+    days
+}
+
+fn wake_choices() -> Vec<When> {
+    [When::Never, When::Daily].into_iter().chain(WAKE_HOURS.map(When::Hours)).collect()
+}
+
+/// The layout with the choices of its drop-downs.
+fn fill_in(
+    screens: &[(Screen, u32)],
+    days: &[Day],
+    powertoys: bool,
+    can_wake: bool,
+) -> String {
+    let items = |texts: Vec<String>| -> String {
+        let escape = |t: &String| t.replace('&', "&amp;").replace('<', "&lt;");
+        texts.iter().map(|t| format!("<x:String>{}</x:String>", escape(t))).collect()
+    };
+    let screens = screens.iter().map(|&(screen, secs)| match screen {
+        Screen::Quick => format!("Off after {}", fmt_secs(secs)),
+        Screen::On => "Stay on".to_string(),
+        Screen::Normal => "Normal Windows timeout".to_string(),
+    });
+    let now = now_ft();
+    let days = days.iter().map(|day| {
+        let noon = day.at(Clock { hour: 12, minute: 0 }).unwrap_or(now);
+        time::fmt_day(noon, now, true)
+            .replacen("today (", "Today (", 1)
+            .replacen("tomorrow (", "Tomorrow (", 1)
+    });
+    let startup =
+        if powertoys { "PowerToys starts this app" } else { "The app always starts in Off" };
+    let wakes = wake_choices().into_iter().map(|when| match when {
+        When::Never => "Never".to_string(),
+        When::Daily => "Every day".to_string(),
+        When::Hours(1) => "Every hour".to_string(),
+        When::Hours(hours) => format!("Every {hours} hours"),
+    });
+    let note = if can_wake {
+        "Every few hours is counted from midnight. Rusty Caffeine has to be running, and the PC \
+         asleep, not shut down."
+    } else {
+        "Windows is blocking this right now. In your power plan's advanced settings, set Sleep, \
+         Allow wake timers to Enable."
+    };
+    LAYOUT
+        .replace("%WAKES%", &items(wakes.collect()))
+        .replace("%STAYS%", &items(STAY_MINUTES.map(|n| fmt_secs(n * 60)).to_vec()))
+        .replace("%WAKENOTE%", note)
+        .replace("%DAYS%", &items(days.collect()))
+        .replace("%SCREENS%", &items(screens.collect()))
+        .replace("%FORHOURS%", &items((0..=24).map(|n| n.to_string()).collect()))
+        .replace("%HOURS%", &items((0..24).map(show_hour).collect()))
+        .replace("%MINUTES%", &items((0..60).map(|n| format!("{n:02}")).collect()))
+        .replace("%STARTUP%", startup)
+}
+
+/// Position of the chosen item.
+fn index(list: &ComboBox) -> Result<u32> {
+    Ok(list.SelectedIndex()?.max(0) as u32)
+}
+
+fn clock((hour, minute): &Time) -> Result<Clock> {
+    Ok(Clock { hour: index(hour)? as u16, minute: index(minute)? as u16 })
+}
+
+fn set_clock((hour, minute): &Time, clock: Clock) -> Result<()> {
+    hour.SetSelectedIndex(clock.hour.into())?;
+    minute.SetSelectedIndex(clock.minute.into())
+}
+
+impl Ui {
+    /// Fills in the controls.
+    fn show(&self, config: &Config, powertoys: bool) -> Result<()> {
+        let screen = self.screens.iter().position(|&(screen, secs)| {
+            screen == config.screen && (screen != Screen::Quick || secs == config.screen_off_secs)
+        });
+        self.screen.SetSelectedIndex(screen.unwrap_or(0) as i32)?;
+        self.locked.SetIsOn(config.allow_display_off_while_locked)?;
+        self.startup.SetIsOn(autostart::is_enabled())?;
+        self.startup.SetIsEnabled(!powertoys)?;
+        self.keep_for.0.SetSelectedIndex((config.custom_minutes / 60) as i32)?;
+        self.keep_for.1.SetSelectedIndex((config.custom_minutes % 60) as i32)?;
+        let day = Day::of(config.until_end(now_ft()));
+        let day = self.days.iter().position(|&choice| choice == day);
+        self.until_day.SetSelectedIndex(day.unwrap_or(0) as i32)?;
+        set_clock(&self.until, config.until)?;
+        self.repeat.SetIsOn(config.schedule.repeat)?;
+        set_clock(&self.on, config.schedule.start)?;
+        set_clock(&self.off, config.schedule.end)?;
+        let wake = wake_choices().into_iter().position(|when| when == config.wake.when);
+        self.wake.SetSelectedIndex(wake.unwrap_or(0) as i32)?;
+        set_clock(&self.wake_at, config.wake.at)?;
+        let stay = STAY_MINUTES.into_iter().position(|stay| stay == config.wake.stay_minutes);
+        self.stay.SetSelectedIndex(stay.unwrap_or(0) as i32)?;
+        self.enable(config)?;
+        self.describe(config)
+    }
+
+    /// Says in words what the timers are set to.
+    fn describe(&self, config: &Config) -> Result<()> {
+        let note = if self.minutes()? > 0 {
+            "How long the PC stays awake".to_string()
+        } else {
+            let secs = config.custom_minutes * 60;
+            format!("Choose at least 1 minute. Until then, it stays at {}.", fmt_secs(secs))
+        };
+        self.for_note.SetText(&HSTRING::from(note))?;
+
+        let now = now_ft();
+        let end = config.until_end(now);
+        let (day, clock) = (time::fmt_day(end, now, true), time::fmt_at(end));
+        self.until_text.SetText(&HSTRING::from(format!("Ends {day} at {clock}")))?;
+        let left = fmt_minutes((end - now).div_ceil(60 * FT_SEC));
+        let passed = self.days.get(index(&self.until_day)? as usize).is_some_and(|day| {
+            day.at(config.until).is_some_and(|chosen| chosen != end)
+        });
+        let note = if passed {
+            format!("{left} from now. The date and time you chose have already passed.")
+        } else {
+            format!("{left} from now")
+        };
+        self.until_note.SetText(&HSTRING::from(note))
+    }
+
+    /// Grays out what has no effect.
+    fn enable(&self, config: &Config) -> Result<()> {
+        let daily = config.wake.when == When::Daily;
+        self.wake_at.0.SetIsEnabled(daily)?;
+        self.wake_at.1.SetIsEnabled(daily)?;
+        self.stay.SetIsEnabled(config.wake.when != When::Never)
+    }
+
+    fn show_page(&self, page: Page) -> Result<()> {
+        for (i, (content, mark)) in self.pages.iter().enumerate() {
+            let shown = i == page as usize;
+            let visibility = if shown { Visibility::Visible } else { Visibility::Collapsed };
+            content.SetVisibility(visibility)?;
+            mark.SetVisibility(visibility)?;
+        }
+        Ok(())
+    }
+
+    fn connect(&self) -> Result<()> {
+        for page in Page::ALL {
+            let tab: Button = find(&self.root, &format!("{}Tab", page.name()))?;
+            tab.Click(&RoutedEventHandler::new(move |_, _| match ui() {
+                Some(ui) => ui.show_page(page),
+                None => Ok(()),
+            }))?;
+        }
+        let times = [&self.keep_for, &self.until, &self.on, &self.off, &self.wake_at];
+        let lists = times.into_iter().flat_map(|(hour, minute)| [hour, minute]);
+        for list in lists.chain([&self.screen, &self.until_day, &self.wake, &self.stay]) {
+            list.SelectionChanged(&SelectionChangedEventHandler::new(|_, _| changed()))?;
+        }
+        for switch in [&self.locked, &self.repeat] {
+            switch.Toggled(&RoutedEventHandler::new(|_, _| changed()))?;
+        }
+        self.startup.Toggled(&RoutedEventHandler::new(|_, _| startup_changed()))?;
+        Ok(())
+    }
+
+    /// The length of the custom timer. Can be 0.
+    fn minutes(&self) -> Result<u32> {
+        Ok(index(&self.keep_for.0)? * 60 + index(&self.keep_for.1)?)
+    }
+
+    /// The settings as chosen in the window.
+    fn read(&self) -> Result<Config> {
+        let mut config = self.config.borrow().clone();
+        if let Some(&(screen, secs)) = self.screens.get(index(&self.screen)? as usize) {
+            config.screen = screen;
+            if screen == Screen::Quick {
+                config.screen_off_secs = secs;
+            }
+        }
+        config.allow_display_off_while_locked = self.locked.IsOn()?;
+        let minutes = self.minutes()?;
+        if minutes > 0 {
+            config.custom_minutes = minutes;
+        }
+        config.until = clock(&self.until)?;
+        config.until_day = self.days.get(index(&self.until_day)? as usize).copied();
+        config.schedule.repeat = self.repeat.IsOn()?;
+        config.schedule.start = clock(&self.on)?;
+        config.schedule.end = clock(&self.off)?;
+        if let Some(&when) = wake_choices().get(index(&self.wake)? as usize) {
+            config.wake.when = when;
+        }
+        config.wake.at = clock(&self.wake_at)?;
+        if let Some(&stay) = STAY_MINUTES.get(index(&self.stay)? as usize) {
+            config.wake.stay_minutes = stay;
+        }
+        Ok(config)
+    }
+}
+
+fn changed() -> Result<()> {
+    let Some(ui) = ui() else { return Ok(()) };
+    let config = ui.read()?;
+    ui.enable(&config)?;
+    ui.describe(&config)?;
+    if *ui.config.borrow() == config {
+        return Ok(());
+    }
+    let saved = config.save().is_ok();
+    ui.config.replace(config);
+    if saved {
+        let app = find_window(MAIN_CLASS);
+        if app != 0 {
+            unsafe { PostMessageW(app, WM_CONFIG_CHANGED, 0, 0) };
+        }
+    } else {
+        report(NOT_SAVED);
+    }
+    Ok(())
+}
+
+fn startup_changed() -> Result<()> {
+    let Some(ui) = ui() else { return Ok(()) };
+    let wanted = ui.startup.IsOn()?;
+    // Putting the switch back below lands here again, with nothing left to do.
+    if wanted != autostart::is_enabled() && !autostart::set(wanted) {
+        report(NO_AUTOSTART);
+        ui.startup.SetIsOn(!wanted)?;
+    }
+    Ok(())
+}
+
+fn report(problem: usize) {
+    unsafe { PostMessageW(WINDOW.get(), WM_PROBLEM, problem, 0) };
+}
+
+// The window itself
+
+fn create_window() -> HWND {
+    let (class, title) = (wide(CLASS), wide("Rusty Caffeine settings"));
+    unsafe {
         let instance = GetModuleHandleW(null());
         let info = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
@@ -140,18 +580,17 @@ fn create() -> HWND {
             // winresource gives the exe icon the resource ID 1.
             hIcon: LoadIconW(instance, 1 as *const u16),
             hCursor: LoadCursorW(0, IDC_ARROW as *const u16),
-            hbrBackground: COLOR_BTNFACE + 1,
+            hbrBackground: 0,
             lpszMenuName: null(),
             lpszClassName: class.as_ptr(),
             hIconSm: 0,
         };
-        // Fails harmlessly when the class exists from the last time.
         RegisterClassExW(&info);
-        let hwnd = CreateWindowExW(
-            0,
+        CreateWindowExW(
+            WS_EX_NOREDIRECTIONBITMAP,
             class.as_ptr(),
             title.as_ptr(),
-            STYLE,
+            WS_OVERLAPPEDWINDOW,
             CW_USEDEFAULT,
             CW_USEDEFAULT,
             SIZE.0,
@@ -160,540 +599,120 @@ fn create() -> HWND {
             0,
             instance,
             null(),
-        );
-        if hwnd == 0 {
-            return 0;
-        }
-        WINDOW.set(hwnd);
-        FILLING.set(true);
-        create_controls(hwnd);
-        FILLING.set(false);
-
-        let dpi = GetDpiForWindow(hwnd);
-        let mut rect =
-            RECT { left: 0, top: 0, right: scale(SIZE.0, dpi), bottom: scale(SIZE.1, dpi) };
-        AdjustWindowRectExForDpi(&mut rect, STYLE, 0, 0, dpi);
-        let (w, h) = (rect.right - rect.left, rect.bottom - rect.top);
-        // Centered, so that Save can't end up below the edge of the screen.
-        let mut monitor = MONITORINFO {
-            cbSize: size_of::<MONITORINFO>() as u32,
-            rcMonitor: RECT::default(),
-            rcWork: RECT::default(),
-            dwFlags: 0,
-        };
-        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor);
-        let area = monitor.rcWork;
-        let x = (area.left + area.right - w) / 2;
-        let y = ((area.top + area.bottom - h) / 2).max(area.top);
-        SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
-        layout(dpi);
-        hwnd
+        )
     }
 }
 
-/// Creates the controls in Tab order.
-fn create_controls(hwnd: HWND) {
-    let add = |class: &str, text: &str, style: u32, ex_style: u32, id: i32, place: Place| {
-        let (class, text) = (wide(class), wide(text));
-        let control = unsafe {
-            CreateWindowExW(
-                ex_style,
-                class.as_ptr(),
-                text.as_ptr(),
-                WS_CHILD | WS_VISIBLE | style,
-                0,
-                0,
-                0,
-                0,
-                hwnd,
-                id as HANDLE,
-                GetModuleHandleW(null()),
-                null(),
-            )
-        };
-        CONTROLS.with(|c| c.borrow_mut().push((control, place)));
-    };
-    let label = |text: &str, place: Place| add("STATIC", text, 0, 0, LABEL, place);
-    let group = |text: &str, place: Place| add("BUTTON", text, BS_GROUPBOX, 0, LABEL, place);
-    let button = |text: &str, style: u32, id: i32, place: Place| {
-        add("BUTTON", text, WS_TABSTOP | style, 0, id, place);
-    };
-    let edit = |style: u32, id: i32, place: Place| {
-        add("EDIT", "", WS_TABSTOP | ES_AUTOHSCROLL | style, WS_EX_CLIENTEDGE, id, place);
-        unsafe { SendMessageW(item(id), EM_SETLIMITTEXT, 100, 0) };
-    };
-    let combo = |choices: &[&str], id: i32, place: Place| {
-        let style = WS_TABSTOP | WS_VSCROLL | CBS_DROPDOWNLIST;
-        add("COMBOBOX", "", style, 0, id, place);
-        for choice in choices {
-            send_text(id, CB_ADDSTRING, 0, choice);
-        }
-    };
-    let time = |id: i32, place: Place| {
-        add("SysDateTimePick32", "", WS_TABSTOP | DTS_TIMEFORMAT, 0, id, place);
-        let mut format = [0u16; 80];
-        const LOCALE_SSHORTTIME: u32 = 0x79;
-        unsafe {
-            // Hours and minutes in the user's own format; the default adds seconds.
-            if GetLocaleInfoEx(null(), LOCALE_SSHORTTIME, format.as_mut_ptr(), 80) > 0 {
-                SendMessageW(item(id), DTM_SETFORMATW, 0, format.as_ptr() as isize);
-            }
-        }
-    };
+fn set_attribute(hwnd: HWND, attribute: u32, value: u32) -> bool {
+    let data: *const u32 = &value;
+    unsafe { DwmSetWindowAttribute(hwnd, attribute, data.cast(), 4) >= 0 }
+}
 
-    group("Screens off quickly", [12, 8, 496, 84]);
-    label("Turn screens off after", [24, 33, 150, 20]);
-    edit(ES_NUMBER, SCREEN_OFF, [178, 30, 60, 23]);
-    label("seconds", [246, 33, 100, 20]);
-    let text = "When keeping screens on, let them turn off while the PC is locked";
-    button(text, BS_AUTOCHECKBOX, LOCKED, [24, 62, 470, 20]);
-
-    group("Awake until a set time", [12, 100, 496, 84]);
-    label("End at", [24, 125, 50, 20]);
-    time(UNTIL_END, [78, 122, 90, 23]);
-    label("Screens", [196, 125, 54, 20]);
-    combo(&SCREENS, UNTIL_SCREEN, [254, 121, 180, 200]);
-    button("Repeat every day, starting at", BS_AUTOCHECKBOX, REPEAT, [24, 154, 196, 20]);
-    time(UNTIL_START, [224, 152, 90, 23]);
-
-    group("Countdowns in the tray menu", [12, 192, 496, 54]);
-    edit(0, COUNTDOWNS, [24, 213, 200, 23]);
-    label("minutes, separated by commas", [232, 216, 250, 20]);
-
-    group("Custom modes in the tray menu", [12, 254, 496, 214]);
-    add(
-        "LISTBOX",
-        "",
-        WS_TABSTOP | WS_VSCROLL | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
-        WS_EX_CLIENTEDGE,
-        LIST,
-        [24, 276, 170, 150],
-    );
-    button("Add", 0, ADD, [24, 432, 82, 26]);
-    button("Remove", 0, REMOVE, [112, 432, 82, 26]);
-    label("Name", [210, 279, 76, 20]);
-    edit(0, NAME, [290, 276, 206, 23]);
-    label("Screens", [210, 311, 76, 20]);
-    combo(&SCREENS, PRESET_SCREEN, [290, 307, 206, 200]);
-    label("Off after", [210, 343, 76, 20]);
-    edit(ES_NUMBER, PRESET_SECS, [290, 340, 60, 23]);
-    label("seconds", [358, 343, 100, 20]);
-    label("Timer", [210, 375, 76, 20]);
-    combo(&TIMERS, TIMER, [290, 371, 206, 200]);
-    edit(0, TIMER_VALUE, [290, 404, 90, 23]);
-    add("STATIC", "", 0, 0, TIMER_HINT, [388, 407, 108, 20]);
-
-    button("Start with Windows", BS_AUTOCHECKBOX, START_WITH_WINDOWS, [16, 480, 480, 20]);
-    button("Save", BS_DEFPUSHBUTTON, SAVE, [324, 510, 88, 28]);
-    button("Cancel", 0, CANCEL, [420, 510, 88, 28]);
+/// Follows the light or dark mode chosen in Windows.
+fn update_theme() {
+    let key = r"Software\Microsoft\Windows\CurrentVersion\Themes\Personalize";
+    let dark = system::read_dword(HKEY_CURRENT_USER, key, "AppsUseLightTheme") == Some(0);
+    set_attribute(WINDOW.get(), DWMWA_USE_IMMERSIVE_DARK_MODE, dark.into());
+    if let Some(ui) = ui() {
+        let theme = if dark { ElementTheme::Dark } else { ElementTheme::Light };
+        let _ = ui.root.SetRequestedTheme(theme);
+    }
 }
 
 fn scale(value: i32, dpi: u32) -> i32 {
     value * dpi as i32 / 96
 }
 
-/// Positions all controls and sets their font for a display scale.
-fn layout(dpi: u32) {
-    const DEFAULT_CHARSET: u32 = 1;
-    const CLEARTYPE_QUALITY: u32 = 5;
-    let face = wide("Segoe UI");
-    let font = unsafe {
-        let (height, normal) = (-scale(12, dpi), 400);
-        CreateFontW(
-            height, 0, 0, 0, normal, 0, 0, 0, DEFAULT_CHARSET, 0, 0, CLEARTYPE_QUALITY, 0,
-            face.as_ptr(),
-        )
+/// Centers the window on its screen.
+fn place(hwnd: HWND) {
+    let mut monitor = MONITORINFO {
+        cbSize: size_of::<MONITORINFO>() as u32,
+        rcMonitor: RECT::default(),
+        rcWork: RECT::default(),
+        dwFlags: 0,
     };
-    let controls = CONTROLS.with(|c| c.borrow().clone());
-    for (control, [x, y, w, h]) in controls {
+    unsafe {
+        let dpi = GetDpiForWindow(hwnd);
+        GetMonitorInfoW(MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST), &mut monitor);
+        let area = monitor.rcWork;
+        let w = scale(SIZE.0, dpi).min(area.right - area.left);
+        let h = scale(SIZE.1, dpi).min(area.bottom - area.top);
+        let x = (area.left + area.right - w) / 2;
+        let y = (area.top + area.bottom - h) / 2;
+        SetWindowPos(hwnd, 0, x, y, w, h, SWP_NOZORDER | SWP_NOACTIVATE);
+    }
+    fit_island(hwnd);
+}
+
+fn fit_island(hwnd: HWND) {
+    let island = ISLAND.get();
+    if island != 0 {
+        let mut rect = RECT::default();
         unsafe {
-            SendMessageW(control, WM_SETFONT, font as usize, 0);
-            MoveWindow(control, scale(x, dpi), scale(y, dpi), scale(w, dpi), scale(h, dpi), 1);
+            GetClientRect(hwnd, &mut rect);
+            let flags = SWP_NOZORDER | SWP_NOACTIVATE | SWP_SHOWWINDOW;
+            SetWindowPos(island, 0, 0, 0, rect.right, rect.bottom, flags);
         }
     }
-    unsafe { DeleteObject(FONT.replace(font)) };
-}
-
-// Short helpers for single controls
-
-fn item(id: i32) -> HWND {
-    unsafe { GetDlgItem(WINDOW.get(), id) }
-}
-
-fn send(id: i32, msg: u32, w: usize) -> isize {
-    unsafe { SendMessageW(item(id), msg, w, 0) }
-}
-
-fn send_text(id: i32, msg: u32, w: usize, text: &str) {
-    let text = wide(text);
-    unsafe { SendMessageW(item(id), msg, w, text.as_ptr() as isize) };
-}
-
-fn text(id: i32) -> String {
-    let mut buf = [0u16; 256];
-    unsafe { GetWindowTextW(item(id), buf.as_mut_ptr(), buf.len() as i32) };
-    from_wide(&buf).trim().to_string()
-}
-
-fn set_text(id: i32, text: &str) {
-    let text = wide(text);
-    unsafe { SetWindowTextW(item(id), text.as_ptr()) };
-}
-
-fn checked(id: i32) -> bool {
-    send(id, BM_GETCHECK, 0) == 1
-}
-
-fn set_checked(id: i32, on: bool) {
-    send(id, BM_SETCHECK, on.into());
-}
-
-fn enable(id: i32, on: bool) {
-    unsafe { EnableWindow(item(id), on.into()) };
-}
-
-/// Position of the selected choice. A combo box here always has one.
-fn selected(id: i32) -> usize {
-    send(id, CB_GETCURSEL, 0).max(0) as usize
-}
-
-fn time(id: i32) -> Clock {
-    let mut st = SYSTEMTIME::default();
-    let out: *mut SYSTEMTIME = &mut st;
-    unsafe { SendMessageW(item(id), DTM_GETSYSTEMTIME, 0, out as isize) };
-    Clock { hour: st.wHour, minute: st.wMinute }
-}
-
-fn set_time(id: i32, clock: Clock) {
-    let st = SYSTEMTIME {
-        wYear: 2000,
-        wMonth: 1,
-        wDay: 1,
-        wHour: clock.hour,
-        wMinute: clock.minute,
-        ..SYSTEMTIME::default()
-    };
-    let st: *const SYSTEMTIME = &st;
-    unsafe { SendMessageW(item(id), DTM_SETSYSTEMTIME, 0, st as isize) };
-}
-
-fn screen_index(screen: Screen) -> usize {
-    Screen::ALL.iter().position(|&s| s == screen).unwrap_or(0)
-}
-
-impl Draft {
-    fn new(preset: &Preset) -> Draft {
-        let (timer, value) = match preset.timer {
-            Timer::None => (0, String::new()),
-            Timer::Minutes(minutes) => (TIMER_MINUTES, minutes.to_string()),
-            Timer::Until(end) => (TIMER_UNTIL, end.show()),
-        };
-        Draft {
-            name: preset.name.clone(),
-            screen: screen_index(preset.screen),
-            secs: preset.screen_off_secs.to_string(),
-            timer,
-            value,
-        }
-    }
-
-    /// Returns the control with the problem and what's wrong with it.
-    fn check(&self) -> Result<Preset, (i32, String)> {
-        if self.name.is_empty() {
-            return Err((NAME, "Give this mode a name.".to_string()));
-        }
-        let screen = Screen::ALL[self.screen.min(2)];
-        let screen_off_secs = match parse_secs(&self.secs) {
-            Ok(secs) => secs,
-            // Not used by the other choices, so don't complain about it.
-            Err(_) if screen != Screen::Quick => 60,
-            Err(error) => return Err((PRESET_SECS, error)),
-        };
-        let timer = match self.timer {
-            TIMER_MINUTES => Timer::Minutes(
-                parse_minutes(&self.value).ok_or_else(|| (TIMER_VALUE, minutes_error()))?,
-            ),
-            TIMER_UNTIL => {
-                let error = || (TIMER_VALUE, "Enter a time such as 17:30 or 5:30 PM.".to_string());
-                Timer::Until(Clock::parse(&self.value).ok_or_else(error)?)
-            }
-            _ => Timer::None,
-        };
-        Ok(Preset { name: self.name.clone(), screen, screen_off_secs, timer })
-    }
-}
-
-fn parse_secs(text: &str) -> Result<u32, String> {
-    let (min, max) = SCREEN_OFF_RANGE;
-    text.parse()
-        .ok()
-        .filter(|secs| (min..=max).contains(secs))
-        .ok_or_else(|| format!("Enter a number of seconds from {min} to {max}."))
-}
-
-fn parse_minutes(text: &str) -> Option<u32> {
-    text.parse().ok().filter(|minutes| (1..=MAX_MINUTES).contains(minutes))
-}
-
-fn minutes_error() -> String {
-    format!("Enter a whole number of minutes from 1 to {MAX_MINUTES}.")
-}
-
-/// "30, 60 120" and so on. An empty list is fine.
-fn parse_countdowns(text: &str) -> Option<Vec<u32>> {
-    text.split([',', ';', ' ']).filter(|part| !part.is_empty()).map(parse_minutes).collect()
-}
-
-/// Shows the current settings.
-fn fill(config: &Config) {
-    FILLING.set(true);
-    set_text(SCREEN_OFF, &config.screen_off_secs.to_string());
-    set_checked(LOCKED, config.allow_display_off_while_locked);
-    set_time(UNTIL_END, config.until.end);
-    send(UNTIL_SCREEN, CB_SETCURSEL, screen_index(config.until.screen));
-    set_checked(REPEAT, config.until.repeat);
-    set_time(UNTIL_START, config.until.start);
-    let countdowns: Vec<String> = config.countdowns.iter().map(u32::to_string).collect();
-    set_text(COUNTDOWNS, &countdowns.join(", "));
-    for preset in &config.presets {
-        send_text(LIST, LB_ADDSTRING, 0, &preset.name);
-    }
-    DRAFTS.set(config.presets.iter().map(Draft::new).collect());
-    if app::run_by_powertoys() {
-        set_text(START_WITH_WINDOWS, "Start with Windows (PowerToys already starts this app)");
-        enable(START_WITH_WINDOWS, false);
-    } else {
-        set_checked(START_WITH_WINDOWS, autostart::is_enabled());
-    }
-    FILLING.set(false);
-    select(0);
-}
-
-/// Position of the selected custom mode.
-fn current() -> Option<usize> {
-    usize::try_from(send(LIST, LB_GETCURSEL, 0)).ok()
-}
-
-/// Selects a custom mode, if it exists, and shows its details.
-fn select(index: usize) {
-    send(LIST, LB_SETCURSEL, index);
-    show_draft();
-}
-
-fn current_draft() -> Option<Draft> {
-    let index = current()?;
-    DRAFTS.with(|d| d.borrow().get(index).cloned())
-}
-
-fn show_draft() {
-    let empty = Draft {
-        name: String::new(),
-        screen: 0,
-        secs: String::new(),
-        timer: 0,
-        value: String::new(),
-    };
-    let draft = current_draft().unwrap_or(empty);
-    FILLING.set(true);
-    set_text(NAME, &draft.name);
-    send(PRESET_SCREEN, CB_SETCURSEL, draft.screen);
-    set_text(PRESET_SECS, &draft.secs);
-    send(TIMER, CB_SETCURSEL, draft.timer);
-    set_text(TIMER_VALUE, &draft.value);
-    FILLING.set(false);
-    update_enabled();
-}
-
-/// Grays out what doesn't apply to the current choices.
-fn update_enabled() {
-    enable(UNTIL_START, checked(REPEAT));
-    let draft = current_draft();
-    for id in [REMOVE, NAME, PRESET_SCREEN, TIMER] {
-        enable(id, draft.is_some());
-    }
-    enable(PRESET_SECS, draft.as_ref().is_some_and(|d| d.screen == 0));
-    let timer = draft.map_or(0, |d| d.timer);
-    enable(TIMER_VALUE, timer != 0);
-    let hint = match timer {
-        TIMER_MINUTES => "minutes",
-        TIMER_UNTIL => "such as 17:30",
-        _ => "",
-    };
-    set_text(TIMER_HINT, hint);
-}
-
-/// Takes over what was typed or chosen for the selected custom mode.
-fn edited(id: i32) {
-    if FILLING.get() {
-        return;
-    }
-    let Some(index) = current() else { return };
-    let old_timer = current_draft().map(|d| d.timer);
-    if id == TIMER && old_timer != Some(selected(TIMER)) {
-        // The old value doesn't fit the new kind of timer.
-        FILLING.set(true);
-        let value = match selected(TIMER) {
-            TIMER_MINUTES => "60".to_string(),
-            TIMER_UNTIL => Clock { hour: 17, minute: 30 }.show(),
-            _ => String::new(),
-        };
-        set_text(TIMER_VALUE, &value);
-        FILLING.set(false);
-    }
-    let draft = Draft {
-        name: text(NAME),
-        screen: selected(PRESET_SCREEN),
-        secs: text(PRESET_SECS),
-        timer: selected(TIMER),
-        value: text(TIMER_VALUE),
-    };
-    if id == NAME {
-        send(LIST, LB_DELETESTRING, index);
-        send_text(LIST, LB_INSERTSTRING, index, &draft.name);
-        send(LIST, LB_SETCURSEL, index);
-    }
-    DRAFTS.with(|d| {
-        if let Some(slot) = d.borrow_mut().get_mut(index) {
-            *slot = draft;
-        }
-    });
-    update_enabled();
-}
-
-fn add_preset() {
-    let names: Vec<String> = DRAFTS.with(|d| d.borrow().iter().map(|d| d.name.clone()).collect());
-    let name = (1..)
-        .map(|n| if n == 1 { "New mode".to_string() } else { format!("New mode {n}") })
-        .find(|name| !names.contains(name))
-        .unwrap_or_default();
-    let draft = Draft {
-        name: name.clone(),
-        screen: 0,
-        secs: "60".to_string(),
-        timer: 0,
-        value: String::new(),
-    };
-    DRAFTS.with(|d| d.borrow_mut().push(draft));
-    send_text(LIST, LB_ADDSTRING, 0, &name);
-    select(names.len());
-    unsafe { SetFocus(item(NAME)) };
-}
-
-fn remove_preset() {
-    let Some(index) = current() else { return };
-    let left = DRAFTS.with(|d| {
-        let mut drafts = d.borrow_mut();
-        if index < drafts.len() {
-            drafts.remove(index);
-        }
-        drafts.len()
-    });
-    send(LIST, LB_DELETESTRING, index);
-    select(index.min(left.saturating_sub(1)));
-    // Remove is grayed out once the list is empty, which would strand the keyboard there.
-    if left == 0 {
-        unsafe { SetFocus(item(ADD)) };
-    }
-}
-
-/// Reads all settings from the window. On a problem, returns the control and the message.
-fn collect() -> Result<Config, (i32, String)> {
-    let screen_off_secs = parse_secs(&text(SCREEN_OFF)).map_err(|error| (SCREEN_OFF, error))?;
-    let countdowns = parse_countdowns(&text(COUNTDOWNS)).ok_or_else(|| {
-        (COUNTDOWNS, "Enter minutes separated by commas, such as 30, 60.".to_string())
-    })?;
-    let drafts = DRAFTS.with(|d| d.borrow().clone());
-    let mut presets: Vec<Preset> = Vec::new();
-    for (i, draft) in drafts.iter().enumerate() {
-        let result = match draft.check() {
-            Ok(preset) if presets.iter().any(|p| p.name == preset.name) => {
-                Err((NAME, "Another mode already has this name.".to_string()))
-            }
-            other => other,
-        };
-        match result {
-            Ok(preset) => presets.push(preset),
-            Err(problem) => {
-                select(i);
-                return Err(problem);
-            }
-        }
-    }
-    Ok(Config {
-        screen_off_secs,
-        allow_display_off_while_locked: checked(LOCKED),
-        until: Until {
-            end: time(UNTIL_END),
-            screen: Screen::ALL[selected(UNTIL_SCREEN).min(2)],
-            repeat: checked(REPEAT),
-            start: time(UNTIL_START),
-        },
-        countdowns,
-        presets,
-    })
-}
-
-fn save(hwnd: HWND) {
-    let config = match collect() {
-        Ok(config) => config,
-        Err((id, error)) => {
-            message(hwnd, &error, MB_ICONWARNING);
-            unsafe { SetFocus(item(id)) };
-            return;
-        }
-    };
-    let start = checked(START_WITH_WINDOWS);
-    if !app::run_by_powertoys() && start != autostart::is_enabled() && !autostart::set(start) {
-        message(hwnd, "Could not change the Start with Windows setting.", MB_ICONWARNING);
-    }
-    if !app::set_config(config) {
-        let text = "The settings could not be saved. They only apply until you exit the app.";
-        message(hwnd, text, MB_ICONWARNING);
-    }
-    unsafe { DestroyWindow(hwnd) };
 }
 
 unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize {
     match msg {
-        WM_COMMAND => {
-            let (id, code) = ((w & 0xFFFF) as i32, (w >> 16 & 0xFFFF) as u32);
-            match (id, code) {
-                (SAVE, BN_CLICKED) => save(hwnd),
-                (CANCEL, BN_CLICKED) => {
-                    DestroyWindow(hwnd);
-                }
-                (ADD, BN_CLICKED) => add_preset(),
-                (REMOVE, BN_CLICKED) => remove_preset(),
-                (REPEAT, BN_CLICKED) => update_enabled(),
-                (LIST, SELCHANGE) => show_draft(),
-                (NAME | PRESET_SECS | TIMER_VALUE, EN_CHANGE)
-                | (PRESET_SCREEN | TIMER, SELCHANGE) => edited(id),
-                _ => {}
+        WM_SIZE => {
+            fit_island(hwnd);
+            0
+        }
+        WM_SETFOCUS => {
+            if ISLAND.get() != 0 {
+                SetFocus(ISLAND.get());
             }
             0
         }
-        WM_ACTIVATE if w & 0xFFFF == 0 => {
-            FOCUS.set(GetFocus());
-            DefWindowProcW(hwnd, msg, w, l)
-        }
-        WM_SETFOCUS => {
-            SetFocus(FOCUS.get());
+        WM_GETMINMAXINFO => {
+            let dpi = GetDpiForWindow(hwnd);
+            // MINMAXINFO is five points; the fourth is the smallest size.
+            let smallest = (l as *mut POINT).add(3);
+            *smallest = POINT { x: scale(MIN_SIZE.0, dpi), y: scale(MIN_SIZE.1, dpi) };
             0
         }
         WM_DPICHANGED => {
+            // Windows suggests a place and size for the new scaling.
             let rect = *(l as *const RECT);
             let (width, height) = (rect.right - rect.left, rect.bottom - rect.top);
             let flags = SWP_NOZORDER | SWP_NOACTIVATE;
             SetWindowPos(hwnd, 0, rect.left, rect.top, width, height, flags);
-            layout((w & 0xFFFF) as u32);
+            0
+        }
+        WM_SETTINGCHANGE => {
+            update_theme();
+            0
+        }
+        WM_TIMER => {
+            if let Some(ui) = ui() {
+                let config = ui.config.borrow().clone();
+                let _ = ui.describe(&config);
+            }
+            0
+        }
+        WM_SHOW_PAGE => {
+            if let (Some(ui), Some(&page)) = (ui(), Page::ALL.get(w)) {
+                let _ = ui.show_page(page);
+            }
+            if IsIconic(hwnd) != 0 {
+                ShowWindow(hwnd, SW_RESTORE);
+            }
+            SetForegroundWindow(hwnd);
+            0
+        }
+        WM_PROBLEM => {
+            if let Some(text) = PROBLEMS.get(w) {
+                message(hwnd, text, MB_ICONWARNING);
+            }
             0
         }
         WM_DESTROY => {
-            WINDOW.set(0);
-            FOCUS.set(0);
-            CONTROLS.set(Vec::new());
-            DRAFTS.set(Vec::new());
-            DeleteObject(FONT.replace(0));
+            ISLAND.set(0);
+            PostQuitMessage(0);
             0
         }
         _ => DefWindowProcW(hwnd, msg, w, l),
@@ -704,48 +723,71 @@ unsafe extern "system" fn window_proc(hwnd: HWND, msg: u32, w: usize, l: isize) 
 mod tests {
     use super::*;
 
-    fn draft(screen: usize, secs: &str, timer: usize, value: &str) -> Draft {
-        Draft {
-            name: "Test".to_string(),
-            screen,
-            secs: secs.to_string(),
-            timer,
-            value: value.to_string(),
+    #[test]
+    fn layout_has_all_names() {
+        let mut names: Vec<String> =
+            ["SolidBackground", "ScreenBox", "LockedSwitch", "StartupSwitch", "RepeatSwitch"]
+                .into_iter()
+                .chain(["ForHours", "ForMinutes", "ForNote", "WakeBox", "StayBox"])
+                .chain(["UntilDay", "UntilText", "UntilNote"])
+                .map(String::from)
+                .collect();
+        for page in Page::ALL {
+            names.extend(["Page", "Mark", "Tab"].map(|part| format!("{}{part}", page.name())));
+        }
+        for time in ["Until", "On", "Off", "Wake"] {
+            names.extend(["Hour", "Minute"].map(|part| format!("{time}{part}")));
+        }
+        for name in names {
+            assert!(LAYOUT.contains(&format!("x:Name=\"{name}\"")), "{name}");
         }
     }
 
     #[test]
-    fn lists_match() {
-        assert_eq!(screen_index(Screen::Quick), 0);
-        assert_eq!(SCREENS.len(), Screen::ALL.len());
+    fn layout_is_filled_in() {
+        let screens = screen_choices(&Config::default());
+        let days = day_choices(&Config::default(), now_ft());
+        let names = [
+            "SCREENS", "HOURS", "FORHOURS", "MINUTES", "STARTUP", "WAKES", "STAYS", "WAKENOTE",
+            "DAYS",
+        ];
+        for on in [false, true] {
+            let layout = fill_in(&screens, &days, on, on);
+            for name in names {
+                assert!(!layout.contains(&format!("%{name}%")), "{name}");
+            }
+            assert!(layout.contains("<x:String>Off after 1 minute</x:String>"));
+            assert!(layout.contains("<x:String>Every 3 hours</x:String>"));
+            assert!(layout.contains("<x:String>Tomorrow ("));
+        }
     }
 
     #[test]
-    fn countdown_lists() {
-        assert_eq!(parse_countdowns("30, 60;120"), Some(vec![30, 60, 120]));
-        assert_eq!(parse_countdowns(""), Some(vec![]));
-        assert_eq!(parse_countdowns("30, soon"), None);
-        assert_eq!(parse_countdowns("0"), None);
+    fn screen_choices_include_the_current_one() {
+        let config = Config { screen_off_secs: 45, ..Config::default() };
+        let choices = screen_choices(&config);
+        assert_eq!(choices.len(), SCREEN_OFF.len() + 3);
+        assert_eq!(choices[1], (Screen::Quick, 45));
+        assert_eq!(choices.last(), Some(&(Screen::Normal, 45)));
     }
 
     #[test]
-    fn drafts_become_presets() {
-        let preset = draft(0, "45", TIMER_MINUTES, "90").check().unwrap();
-        assert_eq!((preset.screen, preset.screen_off_secs), (Screen::Quick, 45));
-        assert_eq!(preset.timer, Timer::Minutes(90));
-        assert_eq!(Draft::new(&preset).check(), Ok(preset));
-
-        let preset = draft(1, "", TIMER_UNTIL, "17:30").check().unwrap();
-        assert_eq!(preset.timer, Timer::Until(Clock { hour: 17, minute: 30 }));
-        assert_eq!(Draft::new(&preset).check(), Ok(preset));
+    fn day_choices_include_the_current_one() {
+        let now = now_ft();
+        let days = day_choices(&Config::default(), now);
+        assert_eq!(days.len(), DAYS as usize);
+        assert_eq!(days[0], Day::of(now));
+        let far = Day::of(now).plus(200);
+        let config = Config { until_day: Some(far), ..Config::default() };
+        assert_eq!(day_choices(&config, now).last(), Some(&far));
     }
 
     #[test]
-    fn mistakes_point_at_the_control() {
-        let problem = |draft: Draft| draft.check().unwrap_err().0;
-        assert_eq!(problem(Draft { name: String::new(), ..draft(0, "60", 0, "") }), NAME);
-        assert_eq!(problem(draft(0, "5", 0, "")), PRESET_SECS);
-        assert_eq!(problem(draft(0, "60", TIMER_MINUTES, "x")), TIMER_VALUE);
-        assert_eq!(problem(draft(0, "60", TIMER_UNTIL, "99:00")), TIMER_VALUE);
+    fn page_names() {
+        for (i, page) in Page::ALL.into_iter().enumerate() {
+            assert_eq!(Page::parse(page.name()), page);
+            assert_eq!(page as usize, i);
+        }
+        assert_eq!(Page::parse("?"), Page::General);
     }
 }

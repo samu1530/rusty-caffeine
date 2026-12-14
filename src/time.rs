@@ -60,24 +60,17 @@ impl Clock {
 
     /// This time on the day `days` after `now`'s local date.
     fn on_day(self, now: u64, days: i64) -> u64 {
-        // Counting from noon keeps daylight saving changes from skipping a day.
-        let noon = SYSTEMTIME { wHour: 12, ..to_local(now) };
-        let day = local_to_ft(&noon)
-            .and_then(|ft| ft.checked_add_signed(days * 86_400 * FT_SEC as i64))
-            .unwrap_or(now);
-        let st = SYSTEMTIME {
-            wHour: self.hour,
-            wMinute: self.minute,
-            wSecond: 0,
-            wMilliseconds: 0,
-            ..to_local(day)
-        };
-        local_to_ft(&st).unwrap_or(now)
+        Day::of(now).plus(days).at(self).unwrap_or(now)
     }
 
     /// The first time after `now` that the clock shows this time.
     pub fn next(self, now: u64) -> u64 {
         (0..=2).map(|day| self.on_day(now, day)).find(|&ft| ft > now).unwrap_or(now)
+    }
+
+    /// The last time, up to and including `now`, that the clock showed this time.
+    pub fn latest(self, now: u64) -> u64 {
+        (-2..=0).rev().map(|day| self.on_day(now, day)).find(|&ft| ft <= now).unwrap_or(now)
     }
 
     /// In the user's own format, such as "19:00" or "7:00 PM".
@@ -96,6 +89,53 @@ impl Clock {
 impl std::fmt::Display for Clock {
     fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
         write!(f, "{:02}:{:02}", self.hour, self.minute)
+    }
+}
+
+/// A local date.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Day {
+    year: u16,
+    month: u16,
+    day: u16,
+}
+
+impl Day {
+    pub fn of(ft: u64) -> Day {
+        let st = to_local(ft);
+        Day { year: st.wYear, month: st.wMonth, day: st.wDay }
+    }
+
+    /// Parses "2026-12-14".
+    pub fn parse(text: &str) -> Option<Day> {
+        if text.len() != 10 {
+            return None;
+        }
+        parse_iso(&format!("{text}T12:00")).map(Day::of)
+    }
+
+    pub fn at(self, time: Clock) -> Option<u64> {
+        local_to_ft(&SYSTEMTIME {
+            wYear: self.year,
+            wMonth: self.month,
+            wDay: self.day,
+            wHour: time.hour,
+            wMinute: time.minute,
+            ..SYSTEMTIME::default()
+        })
+    }
+
+    pub fn plus(self, days: i64) -> Day {
+        // Counting from noon keeps daylight saving changes from skipping a day.
+        self.at(Clock { hour: 12, minute: 0 })
+            .and_then(|noon| noon.checked_add_signed(days * 86_400 * FT_SEC as i64))
+            .map_or(self, Day::of)
+    }
+}
+
+impl std::fmt::Display for Day {
+    fn fmt(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+        write!(f, "{:04}-{:02}-{:02}", self.year, self.month, self.day)
     }
 }
 
@@ -221,29 +261,67 @@ pub fn to_iso(ft: u64) -> String {
     )
 }
 
-/// Like "December 14, 17:00", in the user's own format.
-pub fn fmt_until(ft: u64) -> String {
-    const DATE_MONTHDAY: u32 = 0x80;
-    let st = to_local(ft);
-    let mut date = [0u16; 64];
-    unsafe {
-        GetDateFormatEx(null(), DATE_MONTHDAY, &st, null(), date.as_mut_ptr(), 64, null());
+/// "today", "tomorrow" or "Thursday, December 17", with the date in the user's own format.
+/// `full` adds the date to the first two, like "today (Tuesday, December 15)".
+pub fn fmt_day(ft: u64, now: u64, full: bool) -> String {
+    const LOCALE_SMONTHDAY: u32 = 0x78;
+    let (day, today) = (Day::of(ft), Day::of(now));
+    let near = match day {
+        _ if day == today => "today",
+        _ if day == today.plus(1) => "tomorrow",
+        _ => "",
+    };
+    if !near.is_empty() && !full {
+        return near.to_string();
     }
-    format!("{}, {}", from_wide(&date), fmt_clock(&st))
+    // The user's own order of day and month, such as "MMMM d".
+    let mut order = [0u16; 80];
+    unsafe { GetLocaleInfoEx(null(), LOCALE_SMONTHDAY, order.as_mut_ptr(), 80) };
+    let pattern = wide(&format!("dddd, {}", from_wide(&order)));
+    let mut date = [0u16; 80];
+    let st = to_local(ft);
+    unsafe {
+        GetDateFormatEx(null(), 0, &st, pattern.as_ptr(), date.as_mut_ptr(), 80, null());
+    }
+    let date = from_wide(&date);
+    if near.is_empty() {
+        date
+    } else {
+        format!("{near} ({date})")
+    }
+}
+
+/// Only the time of day, in the user's own format.
+pub fn fmt_at(ft: u64) -> String {
+    fmt_clock(&to_local(ft))
 }
 
 fn fmt_clock(st: &SYSTEMTIME) -> String {
     const TIME_NOSECONDS: u32 = 2;
+    fmt_time(st, TIME_NOSECONDS)
+}
+
+/// Only the hour, in the user's own format, such as "19" or "7 PM".
+pub fn show_hour(hour: u16) -> String {
+    const TIME_NOMINUTESORSECONDS: u32 = 1;
+    let st = SYSTEMTIME { wYear: 2000, wMonth: 1, wDay: 1, wHour: hour, ..SYSTEMTIME::default() };
+    fmt_time(&st, TIME_NOMINUTESORSECONDS)
+}
+
+fn fmt_time(st: &SYSTEMTIME, flags: u32) -> String {
     let mut time = [0u16; 64];
-    unsafe { GetTimeFormatEx(null(), TIME_NOSECONDS, st, null(), time.as_mut_ptr(), 64) };
+    unsafe { GetTimeFormatEx(null(), flags, st, null(), time.as_mut_ptr(), 64) };
     from_wide(&time)
 }
 
-/// "1:02:05", or "10:00" when under an hour.
+/// "2 days 1:02:05", "1:02:05", or "10:00" when under an hour.
 pub fn fmt_remaining(ms: u64) -> String {
     let secs = ms / 1000;
     let (h, m, s) = (secs / 3600, secs % 3600 / 60, secs % 60);
-    if h > 0 {
+    if h >= 24 {
+        let days = h / 24;
+        format!("{days} day{} {}:{m:02}:{s:02}", if days == 1 { "" } else { "s" }, h % 24)
+    } else if h > 0 {
         format!("{h}:{m:02}:{s:02}")
     } else {
         format!("{m}:{s:02}")
@@ -253,6 +331,14 @@ pub fn fmt_remaining(ms: u64) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hours_are_distinct() {
+        let mut hours: Vec<String> = (0..24).map(show_hour).collect();
+        hours.dedup();
+        assert_eq!(hours.len(), 24);
+        assert!(hours.iter().all(|hour| !hour.is_empty()), "{hours:?}");
+    }
 
     #[test]
     fn iso_with_offset() {
@@ -305,6 +391,30 @@ mod tests {
         assert!(to_iso(next).contains("T19:00:00"));
         // Exactly at that time, the next one is tomorrow.
         assert!(seven.next(next) > next);
+        assert_eq!(seven.latest(next), next);
+        assert!(seven.latest(next - 1) < next - 1);
+        assert!(seven.latest(now) <= now);
+    }
+
+    #[test]
+    fn days() {
+        let day = Day::parse("2026-12-31").unwrap();
+        assert_eq!(day.to_string(), "2026-12-31");
+        assert_eq!(day.plus(1).to_string(), "2027-01-01");
+        assert_eq!(day.plus(-31).to_string(), "2026-11-30");
+        assert_eq!(day.at(Clock { hour: 9, minute: 5 }), parse_iso("2026-12-31T09:05"));
+        for text in ["", "2026-13-01", "2026-12-31T09:05", "19:00"] {
+            assert_eq!(Day::parse(text), None, "{text}");
+        }
+
+        let now = parse_iso("2026-12-15T23:00").unwrap();
+        let name = |text, full| fmt_day(parse_iso(text).unwrap(), now, full);
+        assert_eq!(name("2026-12-15T23:30", false), "today");
+        assert_eq!(name("2026-12-16T00:10", false), "tomorrow");
+        assert!(name("2026-12-16T00:10", true).starts_with("tomorrow ("));
+        assert!(name("2026-12-16T00:10", true).contains("16"));
+        assert!(name("2026-12-17T09:00", false).contains("17"));
+        assert_eq!(name("2026-12-17T09:00", false), name("2026-12-17T09:00", true));
     }
 
     #[test]
@@ -330,5 +440,7 @@ mod tests {
         assert_eq!(fmt_remaining(3_725_000), "1:02:05");
         assert_eq!(fmt_remaining(600_000), "10:00");
         assert_eq!(fmt_remaining(59_999), "0:59");
+        assert_eq!(fmt_remaining(86_400_000), "1 day 0:00:00");
+        assert_eq!(fmt_remaining(176_523_000), "2 days 1:02:03");
     }
 }

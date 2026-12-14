@@ -125,7 +125,7 @@ impl Change {
     }
 }
 
-fn active_scheme() -> Option<GUID> {
+pub fn active_scheme() -> Option<GUID> {
     let mut scheme = null_mut();
     unsafe {
         if PowerGetActiveScheme(0, &mut scheme) != 0 || scheme.is_null() {

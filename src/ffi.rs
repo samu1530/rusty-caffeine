@@ -19,15 +19,17 @@ pub const ERROR_ALREADY_EXISTS: u32 = 183;
 // Window messages
 pub const WM_NULL: u32 = 0x0000;
 pub const WM_DESTROY: u32 = 0x0002;
-pub const WM_ACTIVATE: u32 = 0x0006;
+pub const WM_SIZE: u32 = 0x0005;
 pub const WM_SETFOCUS: u32 = 0x0007;
+pub const WM_CLOSE: u32 = 0x0010;
+pub const WM_SETTINGCHANGE: u32 = 0x001A;
 pub const WM_TIMECHANGE: u32 = 0x001E;
-pub const WM_SETFONT: u32 = 0x0030;
 pub const WM_ENDSESSION: u32 = 0x0016;
-pub const WM_COMMAND: u32 = 0x0111;
+pub const WM_GETMINMAXINFO: u32 = 0x0024;
 pub const WM_TIMER: u32 = 0x0113;
 pub const WM_MOUSEMOVE: u32 = 0x0200;
 pub const WM_LBUTTONUP: u32 = 0x0202;
+pub const WM_LBUTTONDBLCLK: u32 = 0x0203;
 pub const WM_RBUTTONUP: u32 = 0x0205;
 pub const WM_POWERBROADCAST: u32 = 0x0218;
 pub const WM_DPICHANGED: u32 = 0x02E0;
@@ -43,7 +45,6 @@ pub const WTS_SESSION_UNLOCK: usize = 8;
 
 // Menus and message boxes
 pub const MF_STRING: u32 = 0x0000;
-pub const MF_GRAYED: u32 = 0x0001;
 pub const MF_CHECKED: u32 = 0x0008;
 pub const MF_POPUP: u32 = 0x0010;
 pub const MF_SEPARATOR: u32 = 0x0800;
@@ -53,23 +54,26 @@ pub const TPM_RETURNCMD: u32 = 0x0100;
 pub const MB_ICONWARNING: u32 = 0x0030;
 pub const MB_ICONINFORMATION: u32 = 0x0040;
 
-// Windows and controls
-pub const WS_CHILD: u32 = 0x4000_0000;
-pub const WS_VISIBLE: u32 = 0x1000_0000;
-pub const WS_CAPTION: u32 = 0x00C0_0000;
-pub const WS_VSCROLL: u32 = 0x0020_0000;
-pub const WS_SYSMENU: u32 = 0x0008_0000;
-pub const WS_MINIMIZEBOX: u32 = 0x0002_0000;
-pub const WS_TABSTOP: u32 = 0x0001_0000;
-pub const WS_EX_CLIENTEDGE: u32 = 0x0200;
+// Windows
+pub const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
+pub const WS_EX_NOREDIRECTIONBITMAP: u32 = 0x0020_0000;
 pub const CW_USEDEFAULT: i32 = i32::MIN;
 pub const SW_SHOW: i32 = 5;
 pub const SW_RESTORE: i32 = 9;
 pub const MONITOR_DEFAULTTONEAREST: u32 = 2;
 pub const SWP_NOZORDER: u32 = 0x0004;
 pub const SWP_NOACTIVATE: u32 = 0x0010;
-pub const COLOR_BTNFACE: isize = 15;
+pub const SWP_SHOWWINDOW: u32 = 0x0040;
 pub const IDC_ARROW: usize = 32512;
+pub const DWMWA_USE_IMMERSIVE_DARK_MODE: u32 = 20;
+pub const DWMWA_CAPTION_COLOR: u32 = 35;
+pub const DWMWA_SYSTEMBACKDROP_TYPE: u32 = 38;
+pub const DWMWA_COLOR_NONE: u32 = 0xFFFF_FFFE;
+/// The Windows 11 background that picks up the wallpaper's colors.
+pub const DWMSBT_MAINWINDOW: u32 = 2;
+
+pub const COINIT_APARTMENTTHREADED: u32 = 2;
+pub const E_FAIL: i32 = 0x8000_4005_u32 as i32;
 
 // Tray icon
 pub const NIM_ADD: u32 = 0;
@@ -131,12 +135,6 @@ pub struct MONITORINFO {
     pub rcMonitor: RECT,
     pub rcWork: RECT,
     pub dwFlags: u32,
-}
-
-#[repr(C)]
-pub struct INITCOMMONCONTROLSEX {
-    pub dwSize: u32,
-    pub dwICC: u32,
 }
 
 #[repr(C)]
@@ -231,11 +229,20 @@ const _: () = {
 extern "system" {
     pub fn GetLastError() -> u32;
     pub fn LocalFree(p: *mut c_void) -> *mut c_void;
-    pub fn GetLocaleInfoEx(locale: *const u16, kind: u32, buf: *mut u16, len: i32) -> i32;
     pub fn CloseHandle(h: HANDLE) -> BOOL;
     pub fn GetModuleHandleW(name: *const u16) -> HANDLE;
     pub fn CreateMutexW(attrs: *const c_void, owner: BOOL, name: *const u16) -> HANDLE;
     pub fn CreateEventW(attrs: *const c_void, manual: BOOL, set: BOOL, name: *const u16) -> HANDLE;
+    pub fn CreateWaitableTimerW(attrs: *const c_void, manual: BOOL, name: *const u16) -> HANDLE;
+    pub fn SetWaitableTimer(
+        timer: HANDLE,
+        due: *const i64,
+        period: i32,
+        callback: *const c_void,
+        context: *const c_void,
+        resume: BOOL,
+    ) -> BOOL;
+    pub fn CancelWaitableTimer(timer: HANDLE) -> BOOL;
     pub fn GetTickCount64() -> u64;
     pub fn GetCurrentProcessId() -> u32;
     pub fn OpenProcess(access: u32, inherit: BOOL, pid: u32) -> HANDLE;
@@ -285,6 +292,7 @@ extern "system" {
         local: *const SYSTEMTIME,
         utc: *mut SYSTEMTIME,
     ) -> BOOL;
+    pub fn GetLocaleInfoEx(locale: *const u16, kind: u32, buf: *mut u16, len: i32) -> i32;
     pub fn GetDateFormatEx(
         locale: *const u16,
         flags: u32,
@@ -322,11 +330,11 @@ extern "system" {
         param: *const c_void,
     ) -> HWND;
     pub fn DestroyWindow(hwnd: HWND) -> BOOL;
+    pub fn FindWindowW(class: *const u16, title: *const u16) -> HWND;
+    pub fn GetClientRect(hwnd: HWND, rect: *mut RECT) -> BOOL;
     pub fn DefWindowProcW(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize;
     pub fn GetMessageW(msg: *mut MSG, hwnd: HWND, min: u32, max: u32) -> BOOL;
     pub fn TranslateMessage(msg: *const MSG) -> BOOL;
-    pub fn IsDialogMessageW(dialog: HWND, msg: *const MSG) -> BOOL;
-    pub fn SendMessageW(hwnd: HWND, msg: u32, w: usize, l: isize) -> isize;
     pub fn DispatchMessageW(msg: *const MSG) -> isize;
     pub fn PostMessageW(hwnd: HWND, msg: u32, w: usize, l: isize) -> BOOL;
     pub fn PostQuitMessage(code: i32);
@@ -342,24 +350,11 @@ extern "system" {
     pub fn RegisterPowerSettingNotification(hwnd: HWND, setting: *const GUID, flags: u32) -> HANDLE;
     pub fn ShowWindow(hwnd: HWND, cmd: i32) -> BOOL;
     pub fn IsIconic(hwnd: HWND) -> BOOL;
-    pub fn GetFocus() -> HWND;
     pub fn SetFocus(hwnd: HWND) -> HWND;
-    pub fn EnableWindow(hwnd: HWND, enable: BOOL) -> BOOL;
-    pub fn GetDlgItem(hwnd: HWND, id: i32) -> HWND;
-    pub fn SetWindowTextW(hwnd: HWND, text: *const u16) -> BOOL;
-    pub fn GetWindowTextW(hwnd: HWND, buf: *mut u16, len: i32) -> i32;
     pub fn SetWindowPos(hwnd: HWND, after: HWND, x: i32, y: i32, w: i32, h: i32, f: u32) -> BOOL;
-    pub fn MoveWindow(hwnd: HWND, x: i32, y: i32, w: i32, h: i32, repaint: BOOL) -> BOOL;
     pub fn MonitorFromWindow(hwnd: HWND, flags: u32) -> HANDLE;
     pub fn GetMonitorInfoW(monitor: HANDLE, info: *mut MONITORINFO) -> BOOL;
     pub fn GetDpiForWindow(hwnd: HWND) -> u32;
-    pub fn AdjustWindowRectExForDpi(
-        rect: *mut RECT,
-        style: u32,
-        menu: BOOL,
-        ex_style: u32,
-        dpi: u32,
-    ) -> BOOL;
     pub fn LoadCursorW(instance: HANDLE, name: *const u16) -> HANDLE;
     pub fn LoadIconW(instance: HANDLE, name: *const u16) -> HANDLE;
     pub fn SetForegroundWindow(hwnd: HWND) -> BOOL;
@@ -456,28 +451,17 @@ extern "system" {
     ) -> u32;
 }
 
-#[link(name = "comctl32")]
+#[link(name = "dwmapi")]
 extern "system" {
-    pub fn InitCommonControlsEx(init: *const INITCOMMONCONTROLSEX) -> BOOL;
+    pub fn DwmSetWindowAttribute(
+        hwnd: HWND,
+        attribute: u32,
+        value: *const c_void,
+        len: u32,
+    ) -> i32;
 }
 
-#[link(name = "gdi32")]
+#[link(name = "ole32")]
 extern "system" {
-    pub fn CreateFontW(
-        height: i32,
-        width: i32,
-        escapement: i32,
-        orientation: i32,
-        weight: i32,
-        italic: u32,
-        underline: u32,
-        strikeout: u32,
-        charset: u32,
-        out_precision: u32,
-        clip_precision: u32,
-        quality: u32,
-        pitch: u32,
-        face: *const u16,
-    ) -> HANDLE;
-    pub fn DeleteObject(h: HANDLE) -> BOOL;
+    pub fn CoInitializeEx(reserved: *const c_void, kind: u32) -> i32;
 }

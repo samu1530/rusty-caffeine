@@ -1,0 +1,459 @@
+<ContentControl xmlns="http://schemas.microsoft.com/winfx/2006/xaml/presentation"
+                xmlns:x="http://schemas.microsoft.com/winfx/2006/xaml"
+                FontFamily="Segoe UI" IsTabStop="False"
+                HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch">
+    <!-- The settings window. Names in %percent signs% are filled in by src/window.rs.
+         The colors, cards, sidebar and switch come from Rusty Twinkle Tray. -->
+    <ContentControl.Resources>
+        <ResourceDictionary>
+            <ResourceDictionary.ThemeDictionaries>
+                <ResourceDictionary x:Key="Light">
+                    <SolidColorBrush x:Key="CardFill" Color="#B3FFFFFF"/>
+                    <SolidColorBrush x:Key="CardStroke" Color="#0F000000"/>
+                    <SolidColorBrush x:Key="NavFill" Color="#0A000000"/>
+                    <SolidColorBrush x:Key="Hover" Color="#0F000000"/>
+                    <SolidColorBrush x:Key="Press" Color="#08000000"/>
+                    <SolidColorBrush x:Key="Accent" Color="{ThemeResource SystemAccentColorDark1}"/>
+                    <SolidColorBrush x:Key="OnAccent" Color="#FFFFFFFF"/>
+                    <SolidColorBrush x:Key="Solid" Color="#FFF3F3F3"/>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="Default">
+                    <SolidColorBrush x:Key="CardFill" Color="#0DFFFFFF"/>
+                    <SolidColorBrush x:Key="CardStroke" Color="#19000000"/>
+                    <SolidColorBrush x:Key="NavFill" Color="#14FFFFFF"/>
+                    <SolidColorBrush x:Key="Hover" Color="#17FFFFFF"/>
+                    <SolidColorBrush x:Key="Press" Color="#0DFFFFFF"/>
+                    <SolidColorBrush x:Key="Accent" Color="{ThemeResource SystemAccentColorLight2}"/>
+                    <SolidColorBrush x:Key="OnAccent" Color="#FF000000"/>
+                    <SolidColorBrush x:Key="Solid" Color="#FF202020"/>
+                </ResourceDictionary>
+                <ResourceDictionary x:Key="HighContrast">
+                    <SolidColorBrush x:Key="CardFill" Color="Transparent"/>
+                    <SolidColorBrush x:Key="CardStroke" Color="{ThemeResource SystemColorButtonTextColor}"/>
+                    <SolidColorBrush x:Key="NavFill" Color="Transparent"/>
+                    <SolidColorBrush x:Key="Hover" Color="Transparent"/>
+                    <SolidColorBrush x:Key="Press" Color="Transparent"/>
+                    <SolidColorBrush x:Key="Accent" Color="{ThemeResource SystemColorHighlightColor}"/>
+                    <SolidColorBrush x:Key="OnAccent" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                    <SolidColorBrush x:Key="Solid" Color="{ThemeResource SystemColorWindowColor}"/>
+                </ResourceDictionary>
+            </ResourceDictionary.ThemeDictionaries>
+            <Style x:Key="Card" TargetType="Border">
+                <Setter Property="Background" Value="{ThemeResource CardFill}"/>
+                <Setter Property="BorderBrush" Value="{ThemeResource CardStroke}"/>
+                <Setter Property="BorderThickness" Value="1"/>
+                <Setter Property="CornerRadius" Value="4"/>
+                <Setter Property="Padding" Value="16,12"/>
+                <Setter Property="MinHeight" Value="62"/>
+            </Style>
+            <Style x:Key="Caption" TargetType="TextBlock">
+                <Setter Property="FontSize" Value="12"/>
+                <Setter Property="Opacity" Value="0.7"/>
+                <Setter Property="TextWrapping" Value="Wrap"/>
+            </Style>
+            <Style x:Key="Nav" TargetType="Button">
+                <Setter Property="HorizontalAlignment" Value="Stretch"/>
+                <Setter Property="UseSystemFocusVisuals" Value="True"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="Button">
+                            <Grid x:Name="Root" CornerRadius="4" Background="Transparent">
+                            <VisualStateManager.VisualStateGroups>
+                                <VisualStateGroup x:Name="CommonStates">
+                                    <VisualState x:Name="Normal"/>
+                                    <VisualState x:Name="PointerOver">
+                                        <VisualState.Setters>
+                                            <Setter Target="Root.Background" Value="{ThemeResource Hover}"/>
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                    <VisualState x:Name="Pressed">
+                                        <VisualState.Setters>
+                                            <Setter Target="Root.Background" Value="{ThemeResource Press}"/>
+                                        </VisualState.Setters>
+                                    </VisualState>
+                                </VisualStateGroup>
+                            </VisualStateManager.VisualStateGroups>
+                                <ContentPresenter Content="{TemplateBinding Content}" Margin="12,8" HorizontalAlignment="Left" VerticalAlignment="Center"/>
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+            <Style
+                   x:Key="Toggle" TargetType="ToggleSwitch">
+                <Setter Property="ManipulationMode" Value="System,TranslateX"/>
+                <Setter Property="UseSystemFocusVisuals" Value="True"/>
+                <Setter Property="MinWidth" Value="0"/>
+                <Setter Property="OnContent" Value="On"/>
+                <Setter Property="OffContent" Value="Off"/>
+                <Setter Property="Template">
+                    <Setter.Value>
+                        <ControlTemplate TargetType="ToggleSwitch">
+                            <Grid Background="Transparent">
+                                <Grid.Resources>
+                                    <ResourceDictionary>
+                                        <ResourceDictionary.ThemeDictionaries>
+                                            <ResourceDictionary x:Key="Light">
+                                                <SolidColorBrush x:Key="OnFill" Color="{ThemeResource SystemAccentColorDark1}"/>
+                                                <SolidColorBrush x:Key="OnKnob" Color="#FFFFFFFF"/>
+                                                <SolidColorBrush x:Key="OffFill" Color="#06000000"/>
+                                                <SolidColorBrush x:Key="OffStroke" Color="#72000000"/>
+                                                <SolidColorBrush x:Key="OffKnob" Color="#9E000000"/>
+                                            </ResourceDictionary>
+                                            <ResourceDictionary x:Key="Default">
+                                                <SolidColorBrush x:Key="OnFill" Color="{ThemeResource SystemAccentColorLight2}"/>
+                                                <SolidColorBrush x:Key="OnKnob" Color="#FF000000"/>
+                                                <SolidColorBrush x:Key="OffFill" Color="#19000000"/>
+                                                <SolidColorBrush x:Key="OffStroke" Color="#8BFFFFFF"/>
+                                                <SolidColorBrush x:Key="OffKnob" Color="#C5FFFFFF"/>
+                                            </ResourceDictionary>
+                                            <ResourceDictionary x:Key="HighContrast">
+                                                <SolidColorBrush x:Key="OnFill" Color="{ThemeResource SystemColorHighlightColor}"/>
+                                                <SolidColorBrush x:Key="OnKnob" Color="{ThemeResource SystemColorHighlightTextColor}"/>
+                                                <SolidColorBrush x:Key="OffFill" Color="{ThemeResource SystemColorWindowColor}"/>
+                                                <SolidColorBrush x:Key="OffStroke" Color="{ThemeResource SystemColorButtonTextColor}"/>
+                                                <SolidColorBrush x:Key="OffKnob" Color="{ThemeResource SystemColorButtonTextColor}"/>
+                                            </ResourceDictionary>
+                                        </ResourceDictionary.ThemeDictionaries>
+                                    </ResourceDictionary>
+                                </Grid.Resources>
+                                <VisualStateManager.VisualStateGroups>
+                                    <VisualStateGroup x:Name="CommonStates">
+                                        <VisualState x:Name="Normal"/>
+                                        <VisualState x:Name="PointerOver">
+                                            <VisualState.Setters>
+                                                <Setter Target="KnobOff.Width" Value="14"/>
+                                                <Setter Target="KnobOff.Height" Value="14"/>
+                                                <Setter Target="KnobOn.Width" Value="14"/>
+                                                <Setter Target="KnobOn.Height" Value="14"/>
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="Pressed"/>
+                                        <VisualState x:Name="Disabled">
+                                            <VisualState.Setters>
+                                                <Setter Target="SwitchRoot.Opacity" Value="0.4"/>
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                    <VisualStateGroup x:Name="ToggleStates">
+                                        <VisualState x:Name="Dragging"/>
+                                        <VisualState x:Name="Off"/>
+                                        <VisualState x:Name="On">
+                                            <Storyboard>
+                                                <DoubleAnimation Storyboard.TargetName="KnobTranslateTransform" Storyboard.TargetProperty="X" To="20" Duration="0:0:0.12"/>
+                                                <DoubleAnimation Storyboard.TargetName="OuterBorder" Storyboard.TargetProperty="Opacity" To="0" Duration="0"/>
+                                                <DoubleAnimation Storyboard.TargetName="SwitchKnobBounds" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+                                                <DoubleAnimation Storyboard.TargetName="KnobOff" Storyboard.TargetProperty="Opacity" To="0" Duration="0"/>
+                                                <DoubleAnimation Storyboard.TargetName="KnobOn" Storyboard.TargetProperty="Opacity" To="1" Duration="0"/>
+                                            </Storyboard>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                    <VisualStateGroup x:Name="ContentStates">
+                                        <VisualState x:Name="OffContent">
+                                            <VisualState.Setters>
+                                                <Setter Target="OffContentPresenter.Opacity" Value="1"/>
+                                                <Setter Target="OnContentPresenter.Opacity" Value="0"/>
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                        <VisualState x:Name="OnContent">
+                                            <VisualState.Setters>
+                                                <Setter Target="OffContentPresenter.Opacity" Value="0"/>
+                                                <Setter Target="OnContentPresenter.Opacity" Value="1"/>
+                                            </VisualState.Setters>
+                                        </VisualState>
+                                    </VisualStateGroup>
+                                </VisualStateManager.VisualStateGroups>
+                                <Grid x:Name="SwitchRoot" VerticalAlignment="Center">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto"/>
+                                        <ColumnDefinition Width="12"/>
+                                        <ColumnDefinition Width="Auto"/>
+                                    </Grid.ColumnDefinitions>
+                                    <Grid x:Name="SwitchAreaGrid" Grid.ColumnSpan="3" Background="Transparent" Control.IsTemplateFocusTarget="True"/>
+                                    <ContentPresenter x:Name="OffContentPresenter" Content="{TemplateBinding OffContent}" VerticalAlignment="Center" HorizontalAlignment="Right" IsHitTestVisible="False"/>
+                                    <ContentPresenter x:Name="OnContentPresenter" Content="{TemplateBinding OnContent}" VerticalAlignment="Center" HorizontalAlignment="Right" Opacity="0" IsHitTestVisible="False"/>
+                                    <Rectangle x:Name="OuterBorder" Grid.Column="2" Width="40" Height="20" RadiusX="10" RadiusY="10" Fill="{ThemeResource OffFill}" Stroke="{ThemeResource OffStroke}" StrokeThickness="1"/>
+                                    <Rectangle x:Name="SwitchKnobBounds" Grid.Column="2" Width="40" Height="20" RadiusX="10" RadiusY="10" Fill="{ThemeResource OnFill}" Opacity="0"/>
+                                    <Grid x:Name="SwitchKnob" Grid.Column="2" HorizontalAlignment="Left" Width="20" Height="20">
+                                        <Ellipse x:Name="KnobOn" Width="12" Height="12" Fill="{ThemeResource OnKnob}" Opacity="0"/>
+                                        <Ellipse x:Name="KnobOff" Width="12" Height="12" Fill="{ThemeResource OffKnob}"/>
+                                        <Grid.RenderTransform>
+                                            <TranslateTransform x:Name="KnobTranslateTransform"/>
+                                        </Grid.RenderTransform>
+                                    </Grid>
+                                    <Thumb x:Name="SwitchThumb" Grid.ColumnSpan="3">
+                                        <Thumb.Template>
+                                            <ControlTemplate TargetType="Thumb">
+                                                <Rectangle Fill="Transparent"/>
+                                            </ControlTemplate>
+                                        </Thumb.Template>
+                                    </Thumb>
+                                </Grid>
+                            </Grid>
+                        </ControlTemplate>
+                    </Setter.Value>
+                </Setter>
+            </Style>
+        </ResourceDictionary>
+    </ContentControl.Resources>
+    <Grid>
+        <!-- Covers the window when Windows can't show its own background -->
+        <Border x:Name="SolidBackground" Background="{ThemeResource Solid}"/>
+        <Grid>
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition Width="210"/>
+                <ColumnDefinition Width="*"/>
+            </Grid.ColumnDefinitions>
+            <StackPanel Spacing="4" Padding="10,16,6,16">
+                <Grid>
+                    <Grid x:Name="GeneralMark">
+                        <Border Background="{ThemeResource NavFill}" CornerRadius="4"/>
+                        <Rectangle Width="3" Height="16" RadiusX="1.5" RadiusY="1.5" HorizontalAlignment="Left" Fill="{ThemeResource Accent}"/>
+                    </Grid>
+                    <Button x:Name="GeneralTab" Style="{StaticResource Nav}" AutomationProperties.Name="General">
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" Glyph="&#xE713;"/>
+                            <TextBlock Text="General" FontSize="14"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+                <Grid>
+                    <Grid x:Name="TimersMark" Visibility="Collapsed">
+                        <Border Background="{ThemeResource NavFill}" CornerRadius="4"/>
+                        <Rectangle Width="3" Height="16" RadiusX="1.5" RadiusY="1.5" HorizontalAlignment="Left" Fill="{ThemeResource Accent}"/>
+                    </Grid>
+                    <Button x:Name="TimersTab" Style="{StaticResource Nav}" AutomationProperties.Name="Timers">
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" Glyph="&#xE916;"/>
+                            <TextBlock Text="Timers" FontSize="14"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+                <Grid>
+                    <Grid x:Name="ScheduleMark" Visibility="Collapsed">
+                        <Border Background="{ThemeResource NavFill}" CornerRadius="4"/>
+                        <Rectangle Width="3" Height="16" RadiusX="1.5" RadiusY="1.5" HorizontalAlignment="Left" Fill="{ThemeResource Accent}"/>
+                    </Grid>
+                    <Button x:Name="ScheduleTab" Style="{StaticResource Nav}" AutomationProperties.Name="Schedule">
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" Glyph="&#xE787;"/>
+                            <TextBlock Text="Schedule" FontSize="14"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+                <Grid>
+                    <Grid x:Name="WakeMark" Visibility="Collapsed">
+                        <Border Background="{ThemeResource NavFill}" CornerRadius="4"/>
+                        <Rectangle Width="3" Height="16" RadiusX="1.5" RadiusY="1.5" HorizontalAlignment="Left" Fill="{ThemeResource Accent}"/>
+                    </Grid>
+                    <Button x:Name="WakeTab" Style="{StaticResource Nav}" AutomationProperties.Name="Wake">
+                        <StackPanel Orientation="Horizontal" Spacing="12">
+                            <FontIcon FontFamily="Segoe Fluent Icons, Segoe MDL2 Assets" FontSize="16" Glyph="&#xE706;"/>
+                            <TextBlock Text="Wake" FontSize="14"/>
+                        </StackPanel>
+                    </Button>
+                </Grid>
+            </StackPanel>
+            <ScrollViewer Grid.Column="1">
+                <StackPanel Padding="16,8,28,32">
+                    <StackPanel x:Name="GeneralPage" Spacing="4">
+                    <TextBlock Text="General" FontSize="28" FontWeight="SemiBold" Margin="0,0,0,14"/>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Screens while awake" FontSize="14" TextWrapping="Wrap"/>
+                                <TextBlock Text="What the screens do while the PC is kept awake" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <ComboBox Grid.Column="1" VerticalAlignment="Center" x:Name="ScreenBox" Width="220" CornerRadius="4" AutomationProperties.Name="Screens while awake">%SCREENS%</ComboBox>
+                        </Grid>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Screens can turn off when locked" FontSize="14" TextWrapping="Wrap"/>
+                                <TextBlock Text="Even if they're set to stay on" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <ToggleSwitch Grid.Column="1" VerticalAlignment="Center" x:Name="LockedSwitch" Style="{StaticResource Toggle}" AutomationProperties.Name="Screens can turn off when locked"/>
+                        </Grid>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Start with Windows" FontSize="14" TextWrapping="Wrap"/>
+                                <TextBlock Text="%STARTUP%" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <ToggleSwitch Grid.Column="1" VerticalAlignment="Center" x:Name="StartupSwitch" Style="{StaticResource Toggle}" AutomationProperties.Name="Start with Windows"/>
+                        </Grid>
+                    </Border>
+                    </StackPanel>
+                    <StackPanel x:Name="TimersPage" Spacing="4" Visibility="Collapsed">
+                    <TextBlock Text="Timers" FontSize="28" FontWeight="SemiBold"/>
+                    <TextBlock Text="Set them here, then start one from the tray menu. Changes also apply to a timer that's running." Style="{StaticResource Caption}"/>
+                    <TextBlock Text="Keep awake for" FontSize="14" FontWeight="SemiBold" Margin="1,12,0,4"/>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Length" FontSize="14" TextWrapping="Wrap"/>
+                                <TextBlock x:Name="ForNote" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <ComboBox x:Name="ForHours" Width="80" CornerRadius="4" AutomationProperties.Name="Hours">%FORHOURS%</ComboBox>
+                                <TextBlock Text="hours" FontSize="14" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="ForMinutes" Width="80" CornerRadius="4" AutomationProperties.Name="Minutes">%MINUTES%</ComboBox>
+                                <TextBlock Text="minutes" FontSize="14" VerticalAlignment="Center"/>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                    <TextBlock Text="Keep awake until" FontSize="14" FontWeight="SemiBold" Margin="1,14,0,4"/>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="End date" FontSize="14" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <ComboBox Grid.Column="1" VerticalAlignment="Center" x:Name="UntilDay" Width="280" CornerRadius="4" AutomationProperties.Name="End date">%DAYS%</ComboBox>
+                        </Grid>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="End time" FontSize="14" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <ComboBox x:Name="UntilHour" Width="96" CornerRadius="4" AutomationProperties.Name="End time, hour">%HOURS%</ComboBox>
+                                <TextBlock Text=":" FontSize="14" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="UntilMinute" Width="80" CornerRadius="4" AutomationProperties.Name="End time, minutes">%MINUTES%</ComboBox>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <StackPanel Spacing="2" VerticalAlignment="Center">
+                            <TextBlock x:Name="UntilText" FontSize="14" FontWeight="SemiBold" TextWrapping="Wrap"/>
+                            <TextBlock x:Name="UntilNote" Style="{StaticResource Caption}"/>
+                        </StackPanel>
+                    </Border>
+                    </StackPanel>
+                    <StackPanel x:Name="SchedulePage" Spacing="4" Visibility="Collapsed">
+                    <TextBlock Text="Schedule" FontSize="28" FontWeight="SemiBold" Margin="0,0,0,14"/>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Repeat every day" FontSize="14" TextWrapping="Wrap"/>
+                                <TextBlock Text="Turns on and off by itself at these times" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <ToggleSwitch Grid.Column="1" VerticalAlignment="Center" x:Name="RepeatSwitch" Style="{StaticResource Toggle}" AutomationProperties.Name="Repeat every day"/>
+                        </Grid>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Turn on at" FontSize="14" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <ComboBox x:Name="OnHour" Width="96" CornerRadius="4" AutomationProperties.Name="Turn on at, hour">%HOURS%</ComboBox>
+                                <TextBlock Text=":" FontSize="14" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="OnMinute" Width="80" CornerRadius="4" AutomationProperties.Name="Turn on at, minutes">%MINUTES%</ComboBox>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Turn off at" FontSize="14" TextWrapping="Wrap"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <ComboBox x:Name="OffHour" Width="96" CornerRadius="4" AutomationProperties.Name="Turn off at, hour">%HOURS%</ComboBox>
+                                <TextBlock Text=":" FontSize="14" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="OffMinute" Width="80" CornerRadius="4" AutomationProperties.Name="Turn off at, minutes">%MINUTES%</ComboBox>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                    <TextBlock Text="If you turn it off by hand, it stays off until the next day. To wake a sleeping PC, use the Wake page." Style="{StaticResource Caption}" Margin="0,8,0,0"/>
+                    </StackPanel>
+                    <StackPanel x:Name="WakePage" Spacing="4" Visibility="Collapsed">
+                    <TextBlock Text="Wake" FontSize="28" FontWeight="SemiBold" Margin="0,0,0,14"/>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Wake the PC from sleep" FontSize="14" TextWrapping="Wrap"/>
+                                <TextBlock Text="At a set time every day, or every few hours" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <ComboBox Grid.Column="1" VerticalAlignment="Center" x:Name="WakeBox" Width="184" CornerRadius="4" AutomationProperties.Name="Wake the PC from sleep">%WAKES%</ComboBox>
+                        </Grid>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Wake time" FontSize="14" TextWrapping="Wrap"/>
+                                <TextBlock Text="For waking every day" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <StackPanel Grid.Column="1" Orientation="Horizontal" Spacing="8" VerticalAlignment="Center">
+                                <ComboBox x:Name="WakeHour" Width="96" CornerRadius="4" AutomationProperties.Name="Wake time, hour">%HOURS%</ComboBox>
+                                <TextBlock Text=":" FontSize="14" VerticalAlignment="Center"/>
+                                <ComboBox x:Name="WakeMinute" Width="80" CornerRadius="4" AutomationProperties.Name="Wake time, minutes">%MINUTES%</ComboBox>
+                            </StackPanel>
+                        </Grid>
+                    </Border>
+                    <Border Style="{StaticResource Card}">
+                        <Grid ColumnSpacing="16">
+                            <Grid.ColumnDefinitions>
+                                <ColumnDefinition Width="*"/>
+                                <ColumnDefinition Width="Auto"/>
+                            </Grid.ColumnDefinitions>
+                            <StackPanel Spacing="2" VerticalAlignment="Center">
+                                <TextBlock Text="Then stay awake for" FontSize="14" TextWrapping="Wrap"/>
+                                <TextBlock Text="After that, the PC can go back to sleep" Style="{StaticResource Caption}"/>
+                            </StackPanel>
+                            <ComboBox Grid.Column="1" VerticalAlignment="Center" x:Name="StayBox" Width="184" CornerRadius="4" AutomationProperties.Name="Then stay awake for">%STAYS%</ComboBox>
+                        </Grid>
+                    </Border>
+                    <TextBlock Text="%WAKENOTE%" Style="{StaticResource Caption}" Margin="0,8,0,0"/>
+                    </StackPanel>
+                </StackPanel>
+            </ScrollViewer>
+        </Grid>
+    </Grid>
+</ContentControl>

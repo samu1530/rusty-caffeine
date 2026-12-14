@@ -13,6 +13,7 @@ mod settings;
 mod system;
 mod time;
 mod tray;
+mod wake;
 mod window;
 
 use cli::{Cli, Command};
@@ -20,7 +21,7 @@ use ffi::*;
 use settings::Settings;
 use std::mem::size_of;
 use std::ptr::{null, null_mut};
-use std::sync::atomic::{AtomicIsize, AtomicU32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, Ordering};
 
 /// From the tray icon.
 pub const WM_TRAY: u32 = WM_APP + 1;
@@ -29,6 +30,11 @@ pub const WM_EXIT_REQUESTED: u32 = WM_APP + 2;
 /// Something changed in the settings folder.
 pub const WM_SETTINGS_CHANGED: u32 = WM_APP + 3;
 
+/// From the settings window: the settings file changed.
+pub const WM_CONFIG_CHANGED: u32 = WM_APP + 4;
+/// The hidden main window's class, which is how the settings window finds it.
+pub const MAIN_CLASS: &str = "RustyCaffeineMain";
+
 /// The other timers belong to `app`.
 pub const TIMER_TRAY_RETRY: usize = 10;
 
@@ -36,6 +42,9 @@ pub const TIMER_TRAY_RETRY: usize = 10;
 static MAIN_HWND: AtomicIsize = AtomicIsize::new(0);
 /// Broadcast by Explorer when the taskbar is created again.
 static TASKBAR_CREATED: AtomicU32 = AtomicU32::new(0);
+
+/// The second click of a double-click doesn't count, or it would undo the first.
+static SKIP_CLICK: AtomicBool = AtomicBool::new(false);
 
 /// GUID_ACTIVE_POWERSCHEME: tells us when the user switches power plans.
 const ACTIVE_POWER_PLAN: GUID =
@@ -71,6 +80,7 @@ fn main() {
                 1
             }
         },
+        Ok(Command::Settings { page, powertoys }) => window::run(page, powertoys),
         Ok(Command::Help) => {
             system::print(&cli::HELP.replace('\n', "\r\n"));
             0
@@ -141,12 +151,8 @@ fn run(cli: &Cli) -> Result<i32, &'static str> {
     let mut msg = MSG::default();
     unsafe {
         while GetMessageW(&mut msg, 0, 0, 0) > 0 {
-            // Gives the settings window Tab, Enter and Escape handling.
-            let dialog = window::handle();
-            if dialog == 0 || IsDialogMessageW(dialog, &msg) == 0 {
-                TranslateMessage(&msg);
-                DispatchMessageW(&msg);
-            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
         }
     }
     Ok(msg.wParam as i32)
@@ -154,7 +160,7 @@ fn run(cli: &Cli) -> Result<i32, &'static str> {
 
 /// A hidden top-level window: message-only windows don't get power or taskbar broadcasts.
 fn create_window() -> HWND {
-    let (class, title) = (wide("RustyCaffeineMain"), wide("Rusty Caffeine"));
+    let (class, title) = (wide(MAIN_CLASS), wide("Rusty Caffeine"));
     unsafe {
         let instance = GetModuleHandleW(null());
         let info = WNDCLASSEXW {
@@ -195,8 +201,13 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: usize, l: isize) ->
     match msg {
         WM_TRAY => {
             match l as u32 {
-                // Like Awake, both buttons open the menu.
-                WM_LBUTTONUP | WM_RBUTTONUP => menu::show(hwnd),
+                WM_LBUTTONDBLCLK => SKIP_CLICK.store(true, Ordering::Relaxed),
+                WM_LBUTTONUP => {
+                    if !SKIP_CLICK.swap(false, Ordering::Relaxed) {
+                        app::toggle();
+                    }
+                }
+                WM_RBUTTONUP => menu::show(hwnd),
                 WM_MOUSEMOVE => app::hovered(),
                 _ => {}
             }
@@ -217,6 +228,10 @@ unsafe extern "system" fn main_proc(hwnd: HWND, msg: u32, w: usize, l: isize) ->
         }
         WM_SETTINGS_CHANGED => {
             app::settings_changed();
+            0
+        }
+        WM_CONFIG_CHANGED => {
+            app::reload_config();
             0
         }
         WM_EXIT_REQUESTED => {

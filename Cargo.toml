@@ -1,6 +1,6 @@
 [package]
 name = "rusty-caffeine"
-version = "0.1.0"
+version = "0.4.0"
 edition = "2021"
 description = "Replacement for PowerToys Awake, written in Rust"
 publish = false
@@ -12,6 +12,9 @@ exclude = ["experimental"]
 [dependencies]
 # preserve_order keeps PowerToys' settings file and custom tray times in their original order.
 serde_json = { version = "1", features = ["preserve_order"] }
+# The Windows 11 controls of the settings window. Both are only used while it's open.
+windows-core = "0.52"
+windows-ext = { path = "lib/windows-ext" }
 
 # Build-time only: embeds the icon, version info and manifest into the exe.
 [build-dependencies]

@@ -108,14 +108,17 @@ pub fn parent_pid() -> Option<u32> {
 /// Whether the administrator turned off Awake, or all of PowerToys, through group policy.
 pub fn disabled_by_policy() -> bool {
     let policy = |name: &str| {
-        [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER].into_iter().find_map(|root| read_policy(root, name))
+        [HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER]
+            .into_iter()
+            .find_map(|root| read_dword(root, r"SOFTWARE\Policies\PowerToys", name))
     };
     policy("ConfigureEnabledUtilityAwake").or_else(|| policy("ConfigureGlobalUtilityEnabledState"))
         == Some(0)
 }
 
-fn read_policy(root: HANDLE, name: &str) -> Option<u32> {
-    let (key, name) = (wide("SOFTWARE\\Policies\\PowerToys"), wide(name));
+/// Reads a number from the registry.
+pub fn read_dword(root: HANDLE, key: &str, name: &str) -> Option<u32> {
+    let (key, name) = (wide(key), wide(name));
     let mut value = 0u32;
     let mut len = 4;
     let out: *mut u32 = &mut value;

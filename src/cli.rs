@@ -1,6 +1,7 @@
 //! Command line, with the same options and forms as PowerToys Awake.
 
 use crate::time;
+use crate::window::Page;
 
 pub const HELP: &str = "\
 Rusty Caffeine, a replacement for PowerToys Awake written in Rust
@@ -8,7 +9,7 @@ Rusty Caffeine, a replacement for PowerToys Awake written in Rust
 Usage:
   rusty-caffeine [options]
 
-With no options, starts in Off. Use the tray icon to choose a mode.
+With no options, starts in Off. Click the tray icon to turn it on.
 
 Options:
   -c, --use-pt-config     Share settings with PowerToys (how PowerToys starts Awake)
@@ -37,6 +38,8 @@ pub struct Cli {
 #[derive(Debug, PartialEq)]
 pub enum Command {
     Run(Cli),
+    /// The settings window. Only meant for the app itself, so it isn't in the help.
+    Settings { page: Page, powertoys: bool },
     Help,
     Version,
 }
@@ -108,6 +111,12 @@ pub fn parse(args: &[String]) -> Result<Command, String> {
     }
     if args.iter().any(|a| a == "--version") {
         return Ok(Command::Version);
+    }
+
+    if args.first().is_some_and(|a| a == "--settings") {
+        let page = args.get(1).map(|name| Page::parse(name)).unwrap_or_default();
+        let powertoys = args.iter().any(|a| a == "--powertoys");
+        return Ok(Command::Settings { page, powertoys });
     }
 
     let mut cli = Cli::default();
@@ -226,5 +235,13 @@ mod tests {
         assert_eq!(run(&["-d", "-?"]), Ok(Command::Help));
         assert_eq!(run(&["--version"]), Ok(Command::Version));
         assert_eq!(run(&[]), Ok(Command::Run(Cli::default())));
+    }
+
+    #[test]
+    fn settings_window() {
+        let settings = |page, powertoys| Ok(Command::Settings { page, powertoys });
+        assert_eq!(run(&["--settings"]), settings(Page::General, false));
+        let args = ["--settings", "Timers", "--powertoys"];
+        assert_eq!(run(&args), settings(Page::Timers, true));
     }
 }

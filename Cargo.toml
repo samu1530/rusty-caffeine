@@ -2,11 +2,16 @@
 name = "rusty-caffeine"
 version = "0.1.0"
 edition = "2021"
-description = "Tiny tray app that keeps your PC awake and explains its sleep problems"
+description = "Replacement for PowerToys Awake, written in Rust"
 publish = false
 
-# No runtime dependencies: every Windows call is declared in src/ffi.rs.
+# The older app in experimental/ is a separate project and isn't built with this one.
+[workspace]
+exclude = ["experimental"]
+
 [dependencies]
+# preserve_order keeps PowerToys' settings file and custom tray times in their original order.
+serde_json = { version = "1", features = ["preserve_order"] }
 
 # Build-time only: embeds the icon, version info and manifest into the exe.
 [build-dependencies]

@@ -1,0 +1,20 @@
+[package]
+name = "rusty-caffeine"
+version = "0.1.0"
+edition = "2021"
+description = "Tiny tray app that keeps your PC awake and explains its sleep problems"
+publish = false
+
+# No runtime dependencies: every Windows call is declared in src/ffi.rs.
+[dependencies]
+
+# Build-time only: embeds the icon, version info and manifest into the exe.
+[build-dependencies]
+winresource = "0.1"
+
+[profile.release]
+opt-level = "z"
+lto = true
+codegen-units = 1
+panic = "abort"
+strip = true
